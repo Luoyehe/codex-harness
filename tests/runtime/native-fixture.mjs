@@ -13,6 +13,17 @@ lines.on('line', line => {
   if (['thread/queue/list','thread/queue/update','thread/queue/add'].includes(m.method) && m.params.threadId === 'large') {
     send({ id: m.id, result: { data: [{ input: [{ type: 'text', text: 'x'.repeat(13 * 1024 * 1024), text_elements: [] }] }], nextCursor: null } }); return;
   }
+  if (m.method === 'plugin/list' && m.params?.fixtureCatalog) {
+    const common = { source: {type: 'remote'}, enabled: false, installed: false, authPolicy: 'ON_USE', installPolicy: 'AVAILABLE',
+      availability: 'AVAILABLE', interface: { capabilities: [], screenshots: [], screenshotUrls: [], longDescription: 'd'.repeat(2048) },
+      keywords: Array(36).fill('keyword-value') };
+    const plugins = Array.from({length: 17_100}, (_, i) => ({
+      ...common, name: 'plugin-' + (i % 17_000), id: 'plugin-' + (i % 17_000) + '@test', remotePluginId: 'remote-' + i,
+    }));
+    plugins[0].keywords = ['k'.repeat(1_400_000)];
+    send({id: m.id, result: { marketplaces: [{name:'test',path:null,plugins}], marketplaceLoadErrors: [], featuredPluginIds: [] }});
+    return;
+  }
   if (m.params?.holdReply) {
     heldReplies.push({ id: m.id, method: m.method, oversized: m.params.oversized, dense: m.params.dense });
     return;

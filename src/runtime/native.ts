@@ -1,3 +1,4 @@
+import { boundedCatalogFrame, hasCatalogRows, pluginCatalogFrameBytes, pluginCatalogSchema, type PluginCatalogSchema } from './native-plugin-catalog.js';
 import { MANUAL_MCP_DEFAULT_SECONDS, MANUAL_MCP_REPLY_GRACE_MS } from '../shared/mcp-timeouts.js';
 import { readsRemotePluginCatalog, REMOTE_PLUGIN_CATALOG_NATIVE_MS } from '../shared/plugin-timeouts.js';
 import { NativeMediaEvent, type NativeHistoryShape } from './native-media-event.js';
@@ -16,7 +17,7 @@ const pluginReadTimeoutMs = 25_000;
 
 export interface NativeConfig { bin: string; home: string; cwd: string; env: NodeJS.ProcessEnv; dev?: boolean; isolatedGroup?: boolean; args?: string[]; requestTimeoutMs?: number; launcher?: NativeLauncher; catalogProvider?: string }
 export interface NativeOptions { classifyRejection?: (code: number, message: string) => string | undefined; historyWindowTail?: boolean; historyImageDisplayChars?: number; beforeWrite?: () => void; timeoutMs?: number; onWritten?: () => void }
-interface Pending { historyShape?: NativeHistoryShape | undefined; frameKind?: 'plugin-read' | 'history' | 'queue-read' | 'queue-write' | undefined; id: number; frame: Buffer | null; bytes: number; sent: boolean; flushed: boolean; resolved: boolean; timer: NodeJS.Timeout | null; options: NativeOptions; resolve: (value: JsonValue) => void; reject: (error: Error) => void }
+interface Pending { catalogSchema?: PluginCatalogSchema | undefined; historyShape?: NativeHistoryShape | undefined; frameKind?: 'plugin-read' | 'history' | 'queue-read' | 'queue-write' | undefined; id: number; frame: Buffer | null; bytes: number; sent: boolean; flushed: boolean; resolved: boolean; timer: NodeJS.Timeout | null; options: NativeOptions; resolve: (value: JsonValue) => void; reject: (error: Error) => void }
 
 /** One process, one protocol epoch. A failed process is never restarted in place. */
 export class NativeRpc extends EventEmitter {
@@ -88,7 +89,7 @@ export class NativeRpc extends EventEmitter {
       const historyShape = method === 'thread/timeline/list' ? 'timeline' :
         ['thread/items/list', 'thread/items/read'].includes(method) ? 'items' :
         method === 'thread/read' && params && typeof params === 'object' && !Array.isArray(params) && params.includeTurns === true ? 'thread' : undefined;
-      const entry: Pending = { historyShape, frameKind: pluginRead ? 'plugin-read' : method === 'thread/queue/list' ? 'queue-read' : ['thread/queue/add','thread/queue/update'].includes(method) ? 'queue-write' : historyShape ? 'history' : undefined, id, frame, bytes: frame.length, sent: false, flushed: false, resolved: false, timer: null, options, resolve, reject };
+      const entry: Pending = { catalogSchema: pluginCatalogSchema(method), historyShape, frameKind: pluginRead ? 'plugin-read' : method === 'thread/queue/list' ? 'queue-read' : ['thread/queue/add','thread/queue/update'].includes(method) ? 'queue-write' : historyShape ? 'history' : undefined, id, frame, bytes: frame.length, sent: false, flushed: false, resolved: false, timer: null, options, resolve, reject };
       this.pending.set(id, entry); this.retained += entry.bytes; this.queue.push(entry);
       const slowOperation = method === 'mcpServer/tool/call' || method === 'plugin/install';
       const fallback = method === 'mcpServer/tool/call' ? MANUAL_MCP_DEFAULT_SECONDS * 1000 + MANUAL_MCP_REPLY_GRACE_MS :
@@ -189,6 +190,7 @@ export class NativeRpc extends EventEmitter {
         if (this.mediaEvent && !this.finishMediaEvent()) return;
         this.discardingHistoryFrame = false; offset = newline + 1; continue;
       }
+      let frameLimit: number = LIMITS.frameBytes;
       if (this.inputBytes + piece.length > LIMITS.frameBytes) {
         // This pinned server prefixes successful responses with their numeric ID.
         // Drain known plugin reads (including overdue ones), history reads, and
@@ -197,36 +199,39 @@ export class NativeRpc extends EventEmitter {
         const match = /^\{"id":([0-9]+),"(result|error)":/.exec(prefix);
         const responseId = match ? Number(match[1]) : undefined;
         const entry = responseId === undefined ? undefined : this.pending.get(responseId);
-        if (responseId !== undefined && (this.overduePluginReads.delete(responseId) || (entry?.frameKind === 'plugin-read' && entry.sent))) {
-          if (entry && !entry.resolved) this.rejectPluginCapacity(entry);
-        } else if (!entry && NativeMediaEvent.matches(prefix)) {
-          this.mediaEvent = new NativeMediaEvent();
-          this.mediaEvent.update(this.input.subarray(0, this.inputBytes)); this.mediaEvent.update(piece);
-          if (newline >= 0 && !this.finishMediaEvent()) return;
-        } else if (match?.[2] !== 'result' || !entry?.frameKind || !entry.sent || entry.resolved) {
-          this.fail(new Error('Native frame exceeds byte budget')); return;
-        } else if (entry.frameKind === 'history' && entry.options.historyImageDisplayChars) {
-          const reader = new NativeMediaEvent();
-          reader.update(this.input.subarray(0, this.inputBytes)); reader.update(piece);
-          if (newline < 0) this.historyReply = { reader, entry };
-          else this.finishHistoryReply(entry, reader);
-        } else if (entry.frameKind === 'queue-write') {
-          const reader = new QueueReplyIdentity(entry.id);
-          reader.update(this.input.subarray(0, this.inputBytes)); reader.update(piece);
-          if (newline < 0) this.queueReply = { reader, entry };
-          else this.finishOversizedQueue(entry, reader);
-        } else {
-          entry.resolved = true;
-          entry.reject(entry.frameKind === 'queue-read' ? new DeliveryError('queue_frame_capacity', '原生队列页超过传输容量，正在核对已保存的队列摘要。')
-            : new DeliveryError('history_frame_capacity', '单页历史超过传输容量，请缩小读取窗口。'));
-          this.release(entry);
+        if (entry?.sent && !entry.resolved && entry.catalogSchema && match?.[2] === 'result') frameLimit = pluginCatalogFrameBytes;
+        if (this.inputBytes + piece.length > frameLimit) {
+          if (responseId !== undefined && (this.overduePluginReads.delete(responseId) || (entry?.frameKind === 'plugin-read' && entry.sent))) {
+            if (entry && !entry.resolved) this.rejectPluginCapacity(entry);
+          } else if (!entry && NativeMediaEvent.matches(prefix)) {
+            this.mediaEvent = new NativeMediaEvent();
+            this.mediaEvent.update(this.input.subarray(0, this.inputBytes)); this.mediaEvent.update(piece);
+            if (newline >= 0 && !this.finishMediaEvent()) return;
+          } else if (match?.[2] !== 'result' || !entry?.frameKind || !entry.sent || entry.resolved) {
+            this.fail(new Error('Native frame exceeds byte budget')); return;
+          } else if (entry.frameKind === 'history' && entry.options.historyImageDisplayChars) {
+            const reader = new NativeMediaEvent();
+            reader.update(this.input.subarray(0, this.inputBytes)); reader.update(piece);
+            if (newline < 0) this.historyReply = { reader, entry };
+            else this.finishHistoryReply(entry, reader);
+          } else if (entry.frameKind === 'queue-write') {
+            const reader = new QueueReplyIdentity(entry.id);
+            reader.update(this.input.subarray(0, this.inputBytes)); reader.update(piece);
+            if (newline < 0) this.queueReply = { reader, entry };
+            else this.finishOversizedQueue(entry, reader);
+          } else {
+            entry.resolved = true;
+            entry.reject(entry.frameKind === 'queue-read' ? new DeliveryError('queue_frame_capacity', '原生队列页超过传输容量，正在核对已保存的队列摘要。')
+              : new DeliveryError('history_frame_capacity', '单页历史超过传输容量，请缩小读取窗口。'));
+            this.release(entry);
+          }
+          this.input = Buffer.alloc(0); this.inputBytes = 0;
+          if (newline < 0) { this.discardingHistoryFrame = true; return; }
+          offset = newline + 1; continue;
         }
-        this.input = Buffer.alloc(0); this.inputBytes = 0;
-        if (newline < 0) { this.discardingHistoryFrame = true; return; }
-        offset = newline + 1; continue;
       }
       if (this.inputBytes + piece.length > this.input.length) {
-        const next = Buffer.allocUnsafe(Math.min(LIMITS.frameBytes, Math.max(this.inputBytes + piece.length, this.input.length * 2, 8192)));
+        const next = Buffer.allocUnsafe(Math.min(frameLimit, Math.max(this.inputBytes + piece.length, this.input.length * 2, 8192)));
         this.input.copy(next, 0, 0, this.inputBytes); this.input = next;
       }
       piece.copy(this.input, this.inputBytes); this.inputBytes += piece.length;
@@ -234,13 +239,19 @@ export class NativeRpc extends EventEmitter {
       const line = this.input.subarray(0, this.inputBytes); this.input = Buffer.alloc(0); this.inputBytes = 0; offset = newline + 1;
       if (!line.length) continue;
       try {
+        const prefix = /^\{"id":([0-9]+),"result":/.exec(line.toString('ascii', 0, Math.min(128, line.length)));
+        const catalogEntry = prefix ? this.pending.get(Number(prefix[1])) : undefined;
+        if (catalogEntry?.catalogSchema && !boundedCatalogFrame(line)) { this.rejectPluginCapacity(catalogEntry); continue; }
         const decoded = new TextDecoder('utf-8', { fatal: true }).decode(line);
         const message = JSON.parse(decoded) as Record<string, unknown>;
         if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid native frame');
         const responseId = typeof message.id === 'number' && !('method' in message) ? message.id : undefined;
         if (responseId !== undefined && this.overduePluginReads.delete(responseId)) continue;
         const entry = responseId === undefined ? undefined : this.pending.get(responseId);
-        try { jsonBytes(message); }
+        const catalog = entry?.catalogSchema && catalogEntry === entry && !('error' in message)
+          && Object.keys(message).every(key => key === 'id' || key === 'result' || key === 'jsonrpc')
+          && hasCatalogRows(message.result, entry.catalogSchema);
+        try { if (!catalog) jsonBytes(message); }
         catch (error) {
           if (entry?.frameKind !== 'plugin-read' || !entry.sent || entry.resolved || !(error instanceof DeliveryError) || error.code !== 'capacity') throw error;
           this.rejectPluginCapacity(entry); continue;

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Api } from '../lib/api';
+import { Api, RpcError } from '../lib/api';
 import { SkillSettings } from '../components/SkillSettings';
 import { PluginSettings } from '../components/PluginSettings';
 import { ConfigSettings } from '../components/ConfigSettings';
@@ -27,8 +27,13 @@ function routed(handler: (call: Call) => unknown) {
     vi.fn().mockImplementation(async (_url, init: RequestInit) => {
       const call: Call = JSON.parse(String(init.body));
       calls.push(call);
-      const result = await handler(call);
-      return { ok: true, status: 200, json: async () => ({ ok: true, result }) };
+      try {
+        const result = await handler(call);
+        return { ok: true, status: 200, json: async () => ({ ok: true, result }) };
+      } catch (error) {
+        if (!(error instanceof RpcError)) throw error;
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: error.code, message: error.message } }) };
+      }
     }),
   );
   return { api, calls };
@@ -151,7 +156,7 @@ it('keeps local plugins usable through a slow or failed default catalog and retr
   expect(screen.getByText('正在读取远程插件目录…')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
   expect(calls.map(call => call.params)).toEqual([
-    { projectId: project.id, marketplaceKinds: ['local'] }, { projectId: project.id },
+    { projectId: project.id, limit: 100, marketplaceKinds: ['local'] }, { projectId: project.id, limit: 100 },
   ]);
   await act(async () => rejectRemote());
   expect((await screen.findByRole('alert')).textContent).toContain('远程插件目录读取失败');
@@ -183,6 +188,76 @@ it('isolates installed plugins from an outstanding catalog read and refreshes ju
   expect(settings.onChanged).not.toHaveBeenCalled();
   await waitFor(() => expect(calls.filter(call => call.method === 'plugin/installed')).toHaveLength(2));
   expect(calls.filter(call => call.method === 'plugin/list')).toHaveLength(2);
+});
+it('jumps to the final catalog page and opens the exact remote record even when display IDs repeat', async () => {
+  function row(n: number) {
+    return plugin({ id: n >= 17087 ? 'shared-display-id' : `sample-${n}`,
+      name: `Sample ${n}`, remotePluginId: `remote-${n}`, interface: null });
+  }
+  const { api, calls } = routed(call => {
+    if (call.method === 'plugin/read') {
+      if (call.params.remotePluginId === 'remote-17087') throw new RpcError('该插件无法唯一定位', 'plugin_unavailable');
+      return detail(row(17088));
+    }
+    const local = Boolean(call.params.marketplaceKinds);
+    const total = local ? 125 : 17088;
+    const offset = Number(call.params.offset ?? 0);
+    const plugins = Array.from({ length: Math.min(100, total - offset) }, (_, n) => row(n + offset + 1));
+    return { snapshotId: local ? 'local-snapshot' : 'full-snapshot', totalPlugins: total, offset, limit: 100,
+      marketplaces: [{ name: local ? 'local' : 'sample-market', path: local ? '/local' : null, plugins }] };
+  });
+  const { container } = render(<PluginSettings {...props(api)} />);
+  await screen.findByText('共 171 页，17088 个插件');
+  const page = screen.getByRole('combobox', { name: '插件目录页码' });
+  const cards = () => container.querySelectorAll('.extension-card');
+  expect(cards()).toHaveLength(100);
+  fireEvent.change(page, { target: { value: '171' } });
+  await screen.findByRole('button', { name: /Sample 17088/ });
+  expect(cards()).toHaveLength(88);
+  expect(calls.filter(call => call.method === 'plugin/list')).toHaveLength(3);
+  expect(calls[calls.length - 1]!.params).toEqual({ projectId: project.id, snapshotId: 'full-snapshot', offset: 17000, limit: 100 });
+  fireEvent.click(screen.getByRole('button', { name: /Sample 17087/ }));
+  await screen.findByText('该插件无法唯一定位');
+  fireEvent.click(screen.getByRole('button', { name: /Sample 17088/ }));
+  await screen.findByRole('button', { name: '安装此插件' });
+  expect(screen.getByRole('button', { name: /Sample 17087/ }).getAttribute('aria-pressed')).toBe('false');
+  expect(calls.filter(call => call.method === 'plugin/read').map(call => call.params)).toEqual([
+    { projectId: project.id, pluginId: 'shared-display-id', remotePluginId: 'remote-17087' },
+    { projectId: project.id, pluginId: 'shared-display-id', remotePluginId: 'remote-17088' },
+  ]);
+  fireEvent.click(screen.getByRole('checkbox', { name: /我已查看插件内容/ }));
+  fireEvent.click(await enabledButton({ name: '安装此插件' }));
+  await waitFor(() => expect(calls.find(call => call.method === 'plugin/install')?.params).toMatchObject({
+    pluginId: 'shared-display-id', remotePluginId: 'remote-17088', previewHash: hash,
+  }));
+  fireEvent.change(screen.getByRole('combobox', { name: '浏览目录' }), { target: { value: 'local' } });
+  await screen.findByText('共 2 页，125 个插件');
+  fireEvent.click(screen.getByRole('button', { name: '下一页插件' }));
+  await screen.findByRole('button', { name: /Sample 125/ });
+  expect(calls.find(call => call.params.snapshotId === 'local-snapshot')?.params).toEqual({
+    projectId: project.id, marketplaceKinds: ['local'], offset: 100, snapshotId: 'local-snapshot', limit: 100,
+  });
+});
+it('retains the visible page after failure and recovers an expired snapshot from its first page', async () => {
+  let failures = 0;
+  const { api, calls } = routed(call => {
+    if (call.params.marketplaceKinds) return { marketplaces: [] };
+    if (call.params.offset && ++failures <= 2) {
+      if (failures === 1) throw new Error('network');
+      throw new RpcError('目录快照已过期', 'plugin_catalog_expired');
+    }
+    return { snapshotId: 'current', offset: 0, limit: 100, totalPlugins: 250,
+      marketplaces: [{ name: 'remote', path: null, plugins: [plugin()] }] };
+  });
+  render(<PluginSettings {...props(api)} />);
+  fireEvent.click(await screen.findByRole('button', { name: '下一页插件' }));
+  const retry = await screen.findByRole('button', { name: '重试完整目录' });
+  expect(screen.getByRole('button', { name: /Design Tools/ })).toBeTruthy();
+  fireEvent.click(retry);
+  await screen.findByText(/目录快照已过期/);
+  fireEvent.click(screen.getByRole('button', { name: '重试完整目录' }));
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  expect(calls.filter(call => !call.params.marketplaceKinds).map(call => call.params.offset)).toEqual([undefined,100,100,undefined]);
 });
 it('requires reviewing the selected plugin and submits the exact preview hash', async () => {
   const { api, calls } = routed((call) => catalogResult(call));

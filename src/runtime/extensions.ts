@@ -1,3 +1,4 @@
+import { pluginCatalogSchema, preparePluginCatalog } from './native-plugin-catalog.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { canonical, DeliveryError, integer, jsonBytes, object, onlyKeys, string, type CallContext, type JsonObject, type JsonValue } from './types.js';
@@ -5,10 +6,13 @@ import { validateOfficial } from './validation.js';
 import type { NativeOptions } from './native.js';
 import type { DiagnosticRedactor } from './redaction.js';
 import { extensionMethods } from '../core/extension-methods.js';
+import { canonical as gatewayJson } from '../core/validation.js';
+import { LIMITS as gatewayLimits } from '../core/contracts.js';
 import { McpConfiguration } from './mcp-configuration.js';
 import { McpConfigurationIdentity } from './mcp-configuration-identity.js';
 import { Imports } from './imports.js';
 import { PluginSharing } from './plugin-sharing.js';
+import { PluginCatalogPages } from './plugin-catalog-pages.js';
 import { Feedback } from './feedback.js';
 import { ProjectTrust } from './project-trust.js';
 import { AccountTools } from './account-tools.js';
@@ -63,11 +67,18 @@ function rejectRedacted(value: JsonValue): void {
   else if (value && typeof value === 'object') Object.values(value).forEach(rejectRedacted);
 }
 
+function verifyPluginIdentity(summary: JsonObject, selected: JsonObject): void {
+  if (summary.id !== selected.id || (selected.remotePluginId != null && summary.remotePluginId !== selected.remotePluginId)) {
+    throw new DeliveryError('plugin_changed', '插件身份已更改，请重新读取目录。');
+  }
+}
+
 /** Extension discovery supplies identity and policy. Browser strings never become arbitrary native paths. */
 export class Extensions {
   private mcpConfiguration: McpConfigurationIdentity;
   private imports: Imports;
   private sharing: PluginSharing;
+  private catalogs = new PluginCatalogPages();
   private feedback: Feedback;
   private skillRoots: string[] = [];
   private trust: ProjectTrust;
@@ -85,14 +96,25 @@ export class Extensions {
     if (!this.host.resource) throw new DeliveryError('resource_unsupported', 'Native resource helper is unavailable');
     return this.host.resource(cwd, action, params);
   }
-  notification(method: string, params: JsonObject): boolean { this.imports.notification(method, params); return this.accounts.notification(method, params); }
-  disconnect(clientId?: string, channel?: string): Promise<void> { return this.accounts.disconnect(clientId, channel); }
-  close(): void { this.imports.close(); this.accounts.close(); }
+  notification(method: string, params: JsonObject): boolean {
+    if (method === 'account/updated' || method === 'account/login/completed') this.catalogs.disconnect();
+    this.imports.notification(method, params);
+    return this.accounts.notification(method, params);
+  }
+  disconnect(clientId?: string, channel?: string): Promise<void> { this.catalogs.disconnect(clientId, channel); return this.accounts.disconnect(clientId, channel); }
+  close(): void { this.catalogs.disconnect(); this.imports.close(); this.accounts.close(); }
   private async request(method: string, params: JsonObject, schema: string | undefined, response: string, call = this.host.native): Promise<JsonObject> {
     pageBounds(params); if (schema) validateOfficial(schema, params); jsonBytes(params, 1024 * 1024);
     const result = await call(method, params);
-    try { validateOfficial(response, result); return object(result); }
-    catch { throw new DeliveryError('invalid_native_response', `Invalid ${method} result`, call === this.host.native ? 'not_sent' : 'unknown'); }
+    try {
+      const catalog = pluginCatalogSchema(method);
+      if (catalog) return preparePluginCatalog(catalog, result);
+      validateOfficial(response, result); return object(result);
+    }
+    catch (error) {
+      if (error instanceof DeliveryError && error.code === 'capacity' && pluginCatalogSchema(method)) throw error;
+      throw new DeliveryError('invalid_native_response', `Invalid ${method} result`, call === this.host.native ? 'not_sent' : 'unknown');
+    }
   }
   async call(method: string, params: JsonObject, context: CallContext): Promise<JsonValue> {
     if (!Object.hasOwn(extensionMethods, method)) throw new DeliveryError('method_not_found', 'Unsupported extension operation');
@@ -129,17 +151,35 @@ export class Extensions {
         return { ...await this.resource(extra ?? cwd, 'resource/skill/read', { path: filename }), skillId: id, name: found[0]!.name! };
       }
       case 'plugin/list': case 'plugin/installed': {
-        const allowed = method === 'plugin/list' ? ['cwd', 'marketplaceKinds', 'forceRefetch'] : ['cwd']; onlyKeys(params, allowed);
-        const { cwd, ...rest } = params; return this.request(method, { ...rest, cwds: [this.host.cwd(cwd)] }, method === 'plugin/list' ? 'PluginListParams' : 'PluginInstalledParams', method === 'plugin/list' ? 'PluginListResponse' : 'PluginInstalledResponse');
+        const allowed = method === 'plugin/list' ? ['cwd', 'marketplaceKinds', 'forceRefetch'] : ['cwd'];
+        onlyKeys(params, [...allowed, 'limit', 'offset', 'snapshotId']);
+        const { cwd, limit, offset, snapshotId, ...rest } = params;
+        const nativeParams = { ...rest, cwds: [this.host.cwd(cwd)] };
+        const load = () => this.request(method, nativeParams, method === 'plugin/list' ? 'PluginListParams' : 'PluginInstalledParams',
+          method === 'plugin/list' ? 'PluginListResponse' : 'PluginInstalledResponse');
+        if (limit !== undefined || offset !== undefined || snapshotId !== undefined)
+          return this.catalogs.read(method, nativeParams, params, context, load);
+        const result = await load();
+        // Older clients and the local sharing picker still consume small unpaged lists.
+        try {
+          const reply = { ok: true, result };
+          jsonBytes(reply);
+          gatewayJson(reply, gatewayLimits.responseBytes);
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'capacity')
+            throw new DeliveryError('plugin_catalog_paging_required', '目录较大，请刷新工作台后分页浏览。');
+          throw error;
+        }
+        return result;
       }
       case 'plugin/search': {
         onlyKeys(params, ['cwd', 'searchTerm', 'scope', 'cursor', 'limit']); string(params.searchTerm, 'searchTerm', 512);
         const { cwd, ...rest } = params; return this.request(method, { ...rest, cwds: [this.host.cwd(cwd)] }, 'PluginSearchParams', 'PluginSearchResponse');
       }
       case 'plugin/read': {
-        onlyKeys(params, ['cwd', 'pluginId']); const selected = await this.selectPlugin(params);
+        onlyKeys(params, ['cwd', 'pluginId', 'remotePluginId']); const selected = await this.selectPlugin(params);
         const detail = await this.request(method, selected.locator, 'PluginReadParams', 'PluginReadResponse');
-        if (object(object(detail.plugin).summary).id !== selected.plugin.id) throw new DeliveryError('plugin_changed', 'Plugin identity changed; refresh its catalog');
+        verifyPluginIdentity(object(object(detail.plugin).summary), selected.plugin);
         const plugin = object(detail.plugin), skills = plugin.skills as JsonValue[];
         const remote = typeof selected.locator.remoteMarketplaceName === 'string' && typeof selected.plugin.remotePluginId === 'string';
         const scoped: JsonObject[] = [];
@@ -155,8 +195,9 @@ export class Extensions {
         return { ...detail, plugin: { ...plugin, skills: scoped }, previewHash: hash(detail.plugin!) };
       }
       case 'plugin/skill/read': {
-        onlyKeys(params, ['cwd', 'pluginId', 'skillName']); const skillName = string(params.skillName, 'skillName', 256); const selected = await this.selectPlugin(params);
+        onlyKeys(params, ['cwd', 'pluginId', 'remotePluginId', 'skillName']); const skillName = string(params.skillName, 'skillName', 256); const selected = await this.selectPlugin(params);
         const detail = object((await this.request('plugin/read', selected.locator, 'PluginReadParams', 'PluginReadResponse')).plugin);
+        verifyPluginIdentity(object(detail.summary), selected.plugin);
         const skills = (detail.skills as JsonValue[]).map(skill => object(skill)).filter(skill => skill.name === skillName);
         if (object(detail.summary).id !== params.pluginId || skills.length !== 1) throw new DeliveryError('skill_unavailable', 'Skill is absent or ambiguous in the current plugin details');
         if (typeof selected.locator.remoteMarketplaceName !== 'string' || typeof selected.plugin.remotePluginId !== 'string') {
@@ -179,21 +220,31 @@ export class Extensions {
   }
   private async selectPlugin(params: JsonObject, installed = false): Promise<{ plugin: JsonObject; locator: JsonObject }> {
     const cwd = this.host.cwd(params.cwd), id = string(params.pluginId, 'pluginId', 1024);
+    const remoteId = params.remotePluginId === undefined ? undefined : string(params.remotePluginId, 'remotePluginId', 1024);
     const result = await this.request(installed ? 'plugin/installed' : 'plugin/list', { cwds: [cwd], ...(!installed ? { marketplaceKinds: ['local'] } : {}) }, installed ? 'PluginInstalledParams' : 'PluginListParams', installed ? 'PluginInstalledResponse' : 'PluginListResponse');
     const found: { plugin: JsonObject; locator: JsonObject }[] = [];
     const inspect = (catalog: JsonObject): void => { for (const value of catalog.marketplaces as JsonValue[]) {
       const marketplace = object(value);
       for (const entry of marketplace.plugins as JsonValue[]) {
         const plugin = object(entry); if (plugin.id !== id) continue;
-        found.push({ plugin, locator: { pluginName: plugin.name!, ...(marketplace.path === null ? { remoteMarketplaceName: marketplace.name! } : { marketplacePath: marketplace.path! }) } });
+        found.push({ plugin, locator: { pluginName: plugin.name!, ...(marketplace.path == null ? { remoteMarketplaceName: marketplace.name! } : { marketplacePath: marketplace.path! }) } });
       }
     } };
     inspect(result);
     // A local package does not require a ChatGPT account. Only a remote-only
     // selection asks the authenticated catalog for its current identity.
-    if (!found.length && !installed) inspect(await this.request('plugin/list', { cwds: [cwd], marketplaceKinds: ['vertical', 'workspace-directory', 'shared-with-me', 'created-by-me-remote'] }, 'PluginListParams', 'PluginListResponse'));
-    if (found.length !== 1) throw new DeliveryError('plugin_unavailable', 'Plugin is missing or ambiguous in the current project catalog');
-    return found[0]!;
+    const matches = () => remoteId === undefined ? found : found.filter(row => row.plugin.remotePluginId === remoteId);
+    if (!matches().length && !installed) inspect(await this.request('plugin/list', { cwds: [cwd], marketplaceKinds: ['vertical', 'workspace-directory', 'shared-with-me', 'created-by-me-remote'] }, 'PluginListParams', 'PluginListResponse'));
+    const candidates = matches(), selected = candidates[0];
+    if (!selected) throw new DeliveryError('plugin_unavailable', '当前目录中找不到所选插件，请重新读取。');
+    // Read/install address a market and a name; uninstall accepts only the logical ID.
+    // A unique remote ID on a card cannot make an ambiguous native operation safe.
+    if (candidates.length !== 1 || found.some(row => row !== selected && (installed ||
+      (row.locator.pluginName === selected.locator.pluginName && row.locator.marketplacePath === selected.locator.marketplacePath &&
+       row.locator.remoteMarketplaceName === selected.locator.remoteMarketplaceName)))) {
+      throw new DeliveryError('plugin_unavailable', '市场中有多个同名插件，Codex 无法唯一定位所选条目。');
+    }
+    return selected;
   }
   private async mutate(method: string, params: JsonObject, write: NativeCall, context: CallContext): Promise<JsonValue> {
     switch (method) {
@@ -222,15 +273,16 @@ export class Extensions {
         return this.request(method, { path: skills[0]!.path!, enabled: params.enabled }, 'SkillsConfigWriteParams', 'SkillsConfigWriteResponse', write);
       }
       case 'plugin/install': {
-        onlyKeys(params, ['cwd', 'pluginId', 'previewHash']); const previewHash = revision(params.previewHash); const selected = await this.selectPlugin(params);
+        onlyKeys(params, ['cwd', 'pluginId', 'remotePluginId', 'previewHash']); const previewHash = revision(params.previewHash); const selected = await this.selectPlugin(params);
         if (selected.plugin.availability !== 'AVAILABLE' || selected.plugin.installPolicy === 'NOT_AVAILABLE') throw new DeliveryError('plugin_unavailable', 'Plugin installation is restricted by current policy');
         const detail = await this.request('plugin/read', selected.locator, 'PluginReadParams', 'PluginReadResponse');
-        if (object(object(detail.plugin).summary).id !== params.pluginId || hash(detail.plugin!) !== previewHash) throw new DeliveryError('plugin_changed', 'Plugin details changed; review the current details before installation');
+        verifyPluginIdentity(object(object(detail.plugin).summary), selected.plugin);
+        if (hash(detail.plugin!) !== previewHash) throw new DeliveryError('plugin_changed', 'Plugin details changed; review the current details before installation');
         const result = await this.request(method, { ...selected.locator, installAttemptId: string(context.operationId, 'operationId', 36) }, 'PluginInstallParams', 'PluginInstallResponse', write);
         return { ...result, pluginId: params.pluginId! };
       }
       case 'plugin/uninstall': {
-        onlyKeys(params, ['cwd', 'pluginId']); const selected = await this.selectPlugin(params, true);
+        onlyKeys(params, ['cwd', 'pluginId', 'remotePluginId']); const selected = await this.selectPlugin(params, true);
         if (selected.plugin.installed !== true) throw new DeliveryError('plugin_unavailable', 'Plugin is not currently installed');
         const result = await this.request(method, { pluginId: selected.plugin.id! }, 'PluginUninstallParams', 'PluginUninstallResponse', write);
         return { ...result, pluginId: selected.plugin.id! };

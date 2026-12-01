@@ -1,14 +1,58 @@
 import { hookEventLabel, statusLabel, pluginAuthPolicies, pluginAvailability, pluginInstallPolicy } from '../lib/status-labels';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useSettingsDraft } from '../hooks/useSettingsDraft';
 import type { PluginListResponse } from '../../protocol/ts/v2/PluginListResponse';
 import type { PluginSearchResult } from '../../protocol/ts/v2/PluginSearchResult';
 import type { PluginReadResponse } from '../../protocol/ts/v2/PluginReadResponse';
-import type { Api } from '../lib/api';
+import { RpcError, type Api } from '../lib/api';
 import { safeUrl, type Project } from '../lib/types';
 import { useResource } from '../hooks/useResource';
 import { usePaged } from '../hooks/usePaged';
 import { ExtensionStatus, ReadState, useExtensionAction } from './ExtensionControls';
+const CATALOG_PAGE_SIZE = 100;
+type PluginSummary = PluginSearchResult['plugin'];
+type CatalogCard = Pick<PluginSummary, 'id' | 'name' | 'remotePluginId' | 'installed' | 'enabled' | 'keywords'> & {
+  interface: Pick<NonNullable<PluginSummary['interface']>, 'displayName' | 'shortDescription'> | null;
+};
+type CatalogMarket = Omit<PluginListResponse['marketplaces'][number], 'plugins'> & { plugins: CatalogCard[] };
+type CatalogPage = Omit<PluginListResponse, 'marketplaces'> & {
+  marketplaces: CatalogMarket[];
+  snapshotId: string;
+  totalPlugins: number;
+  offset: number;
+  limit: number;
+};
+type SelectedPlugin = { key: string; id: string; remotePluginId?: string };
+
+function usePluginDirectory(api: Api, projectId: string, key: string, mode: 'local' | 'complete' | 'installed', enabled: boolean) {
+  const scope = JSON.stringify([key, mode]);
+  const position = useRef<{ scope: string; snapshotId: string; offset: number } | undefined>(undefined);
+  const directory = useResource(scope, async signal => {
+    const target = position.current?.scope === scope ? position.current : undefined;
+    try {
+      return await api.call<CatalogPage>(mode === 'installed' ? 'plugin/installed' : 'plugin/list', {
+        projectId, limit: CATALOG_PAGE_SIZE,
+        ...(mode === 'local' ? { marketplaceKinds: ['local'] } : {}),
+        ...(target ? { snapshotId: target.snapshotId, offset: target.offset } : {}),
+      }, signal);
+    } catch (error) {
+      if (error instanceof RpcError && error.code === 'plugin_catalog_expired' && position.current === target)
+        position.current = undefined;
+      throw error;
+    }
+  }, enabled, true);
+  function goTo(offset: number) {
+    if (!directory.data?.snapshotId) return;
+    position.current = { scope, snapshotId: directory.data.snapshotId, offset };
+    directory.refresh();
+  }
+  function reload() {
+    position.current = undefined;
+    directory.refresh();
+  }
+  return { ...directory, goTo, reload };
+}
+
 export function PluginSettings({
   api,
   project,
@@ -30,9 +74,11 @@ export function PluginSettings({
     [term, setTerm] = useState(''),
     [query, setQuery] = useState(''),
     [scope, setScope] = useState('global'),
-    [selected, setSelected] = useState(''),
+    [selected, setSelected] = useState<SelectedPlugin>(),
     [consent, setConsent] = useState(false),
     [skill, setSkill] = useState('');
+  const [localOnly, setLocalOnly] = useState(false);
+  const pagePicker = useRef<HTMLSelectElement>(null);
   const [marketForm, setMarketForm] = useState(false),
     [sourceType, setSourceType] = useState('project'),
     [source, setSource] = useState(''),
@@ -40,25 +86,11 @@ export function PluginSettings({
     [marketConsent, setMarketConsent] = useState(false),
     [marketAction, setMarketAction] = useState<{ method: string; name: string }>();
   useSettingsDraft(Boolean(source || refName));
-  const catalog = useResource(
-    `${key}:${view}`,
-    (signal) =>
-      api.call<PluginListResponse>(
-        view === 'installed' ? 'plugin/installed' : 'plugin/list',
-        { projectId: project.id, ...(view === 'catalog' ? { marketplaceKinds: ['local'] } : {}) },
-        signal,
-      ),
-    visible && view !== 'search',
-    true,
-  );
-  // The native default catalog includes local markets and any enabled remote catalog.
-  // Render the cheaper local read first, then let that default request add its results.
-  const complete = useResource(
-    key,
-    (signal) => api.call<PluginListResponse>('plugin/list', { projectId: project.id }, signal),
-    visible && view === 'catalog' && Boolean(catalog.data || catalog.error),
-    true,
-  );
+  const catalog = usePluginDirectory(api, project.id, key, view === 'installed' ? 'installed' : 'local',
+    visible && view !== 'search');
+  const complete = usePluginDirectory(api, project.id, key, 'complete',
+    visible && view === 'catalog' && Boolean(catalog.data || catalog.error));
+  const identity = selected ? { pluginId: selected.id, ...(selected.remotePluginId ? { remotePluginId: selected.remotePluginId } : {}) } : {};
   const search = usePaged<PluginSearchResult>(
     api,
     'plugin/search',
@@ -67,22 +99,22 @@ export function PluginSettings({
     visible && view === 'search' && Boolean(query),
   );
   const detail = useResource(
-    `${key}:${selected}`,
+    `${key}:${selected?.key ?? ''}`,
     (signal) =>
       api.call<Omit<PluginReadResponse, 'plugin'> & { previewHash: string; plugin: Omit<PluginReadResponse['plugin'], 'skills'> & {
         skills: (PluginReadResponse['plugin']['skills'][number] & { skillPreviewAllowed?: boolean })[] } }>(
         'plugin/read',
-        { projectId: project.id, pluginId: selected },
+        { projectId: project.id, ...identity },
         signal,
       ),
     visible && Boolean(selected),
   );
   const contents = useResource(
-    `${key}:${selected}:${skill}`,
+    `${key}:${selected?.key ?? ''}:${skill}`,
     (signal) =>
       api.call<{ contents: string | null }>(
         'plugin/skill/read',
-        { projectId: project.id, pluginId: selected, skillName: skill },
+        { projectId: project.id, ...identity, skillName: skill },
         signal,
       ),
     visible && Boolean(selected && skill) && detail.data?.plugin.skills.some(row => row.name === skill && row.skillPreviewAllowed === true) === true,
@@ -93,19 +125,26 @@ export function PluginSettings({
   }, [selected, detail.data?.previewHash]);
   useEffect(() => { setConsent(false); setMarketConsent(false); setMarketAction(undefined); },
     [visible, enabled, epoch]);
-  const marketKey = (market: PluginListResponse['marketplaces'][number]) => JSON.stringify([market.name, market.path]);
-  const localMarkets = catalog.data?.marketplaces ?? [], allMarkets = complete.data?.marketplaces ?? [];
-  const ordered = complete.loading || complete.error ? [...allMarkets, ...localMarkets] : [...localMarkets, ...allMarkets];
-  const markets = [...new Map(ordered.map(market => [marketKey(market), market])).values()];
-  const sourceErrors = complete.data?.marketplaceLoadErrors ?? catalog.data?.marketplaceLoadErrors ?? [];
+  const marketKey = (market: CatalogMarket) => JSON.stringify([market.name, market.path]);
+  const showComplete = view === 'catalog' && !localOnly;
+  // Keep the local list interactive while the first remote page is outstanding.
+  const active = showComplete && complete.data ? complete : catalog;
+  const markets = active.data?.marketplaces ?? [];
+  const sources = [...new Map([...(catalog.data?.marketplaces ?? []), ...(complete.data?.marketplaces ?? [])]
+    .map(market => [marketKey(market), market])).values()];
+  const sourceErrors = active.data?.marketplaceLoadErrors ?? [];
   function refreshView() {
     if (view === 'search') search.refresh();
     else {
-      catalog.refresh();
-      if (view === 'catalog' && (catalog.data || catalog.error)) complete.refresh();
+      catalog.reload();
+      if (showComplete && (catalog.data || catalog.error)) complete.reload();
     }
     if (selected) detail.refresh();
     if (skill) contents.refresh();
+  }
+  function changeView(next: string) {
+    if (next !== view) setSelected(undefined);
+    setView(next);
   }
   const rows =
     view === 'search'
@@ -117,6 +156,15 @@ export function PluginSettings({
             marketplacePath: market.path,
           })),
         );
+  const pageSize = active.data?.limit ?? Math.max(1, rows.length);
+  const total = active.data?.totalPlugins ?? rows.length;
+  const pages = view === 'search' ? 1 : Math.ceil(total / pageSize);
+  const page = 1 + Math.floor((active.data?.offset ?? 0) / pageSize);
+  function changePage(next: number) {
+    active.goTo((next - 1) * pageSize);
+    setSelected(undefined);
+    pagePicker.current?.scrollIntoView?.({ block: 'nearest' });
+  }
   const plugin = detail.data?.plugin,
     summary = plugin?.summary;
   const installable =
@@ -135,7 +183,7 @@ export function PluginSettings({
       onSubmitCapture={(event) => { if (!visible) { event.preventDefault(); event.stopPropagation(); } }}>
       <div className="section-heading">
         <h3>插件与市场</h3>
-        <button className="button small" disabled={view === 'search' ? search.loading : catalog.loading || complete.loading} onClick={refreshView}>
+        <button className="button small" disabled={view === 'search' ? search.loading : catalog.loading || (showComplete && complete.loading)} onClick={refreshView}>
           重新读取
         </button>
       </div>
@@ -144,14 +192,14 @@ export function PluginSettings({
         <button
           className="button small"
           aria-pressed={view === 'catalog'}
-          onClick={() => setView('catalog')}
+          onClick={() => changeView('catalog')}
         >
           插件目录
         </button>
         <button
           className="button small"
           aria-pressed={view === 'installed'}
-          onClick={() => setView('installed')}
+          onClick={() => changeView('installed')}
         >
           已安装
         </button>
@@ -175,7 +223,7 @@ export function PluginSettings({
           event.preventDefault();
           if (term.trim()) {
             setQuery(term.trim());
-            setView('search');
+            changeView('search');
           }
         }}
       >
@@ -196,11 +244,20 @@ export function PluginSettings({
         </button>
       </form>
       {view === 'catalog' ? <>
-        {catalog.loading && <p className="muted" role="status">正在读取本地插件目录…</p>}
-        {catalog.error && !complete.data && <p className="error" role="alert">本地插件目录读取失败。{catalog.error}</p>}
-        {complete.loading && <p className="muted" role="status">正在读取远程插件目录…</p>}
-        {complete.error && <p className="error" role="alert">远程插件目录读取失败。{complete.error}</p>}
-        {!complete.loading && (complete.error || (complete.data && sourceErrors.length > 0)) &&
+        <label className="field">浏览目录
+          <select value={localOnly ? 'local' : 'complete'} onChange={event => {
+            setLocalOnly(event.target.value === 'local');
+            setSelected(undefined);
+          }}>
+            <option value="complete">完整目录</option>
+            <option value="local">本地目录</option>
+          </select>
+        </label>
+        {catalog.loading && active === catalog && <p className="muted" role="status">正在读取本地插件目录…</p>}
+        {catalog.error && active === catalog && <p className="error" role="alert">本地插件目录读取失败。{catalog.error}</p>}
+        {showComplete && complete.loading && <p className="muted" role="status">正在读取远程插件目录…</p>}
+        {showComplete && complete.error && <p className="error" role="alert">远程插件目录读取失败。{complete.error}</p>}
+        {showComplete && !complete.loading && (complete.error || (complete.data && sourceErrors.length > 0)) &&
           <button className="button small" onClick={complete.refresh}>重试完整目录</button>}
       </> : <ReadState {...(view === 'search' ? search : catalog)} />}
       {sourceErrors.map((error, index) => (
@@ -208,12 +265,27 @@ export function PluginSettings({
           {error.message}
         </p>
       ))}
+      {pages > 1 && (
+        <label className="inline wrap small">
+          插件目录页码
+          <select ref={pagePicker} aria-label="插件目录页码" value={page} onChange={event => changePage(Number(event.target.value))}>
+            {Array.from({ length: pages }, (_, index) => (
+              <option key={index} value={index + 1}>第 {index + 1} 页</option>
+            ))}
+          </select>
+          <span>共 {pages} 页，{total} 个插件</span>
+        </label>
+      )}
       <div className="extension-cards">
-        {rows.map(({ plugin: item, marketplaceName, marketplacePath }) => (
-          <button
-            className={`extension-card ${selected === item.id ? 'selected' : ''}`}
-            key={JSON.stringify([marketplaceName, marketplacePath, item.id])} aria-pressed={selected === item.id}
-            onClick={() => setSelected(item.id)}
+        {rows.map(({ plugin: item, marketplaceName, marketplacePath }) => {
+          const rowKey = JSON.stringify([marketplaceName, marketplacePath, item.id, item.remotePluginId]);
+          return <button
+            className={`extension-card ${selected?.key === rowKey ? 'selected' : ''}`}
+            key={rowKey} aria-pressed={selected?.key === rowKey}
+            onClick={() => {
+              if (selected?.key !== rowKey) setSelected({ key: rowKey, id: item.id,
+                ...(item.remotePluginId ? { remotePluginId: item.remotePluginId } : {}) });
+            }}
           >
             <strong>{item.interface?.displayName ?? item.name}</strong>
             <span className="small">
@@ -223,9 +295,15 @@ export function PluginSettings({
               {marketplaceName} · {item.installed ? '已安装' : '未安装'} ·{' '}
               {item.enabled ? '启用' : '停用'}
             </span>
-          </button>
-        ))}
+          </button>;
+        })}
       </div>
+      {pages > 1 && (
+        <nav className="inline wrap" aria-label="插件目录翻页">
+          <button className="button small" disabled={page === 1 || active.loading} onClick={() => changePage(page - 1)}>上一页插件</button>
+          <button className="button small" disabled={page === pages || active.loading} onClick={() => changePage(page + 1)}>下一页插件</button>
+        </nav>
+      )}
       {view === 'search' && search.hasMore && (
         <button className="button" disabled={search.loading} onClick={() => void search.more()}>
           更多搜索结果
@@ -234,7 +312,7 @@ export function PluginSettings({
       {!rows.length &&
         !(view === 'search'
           ? search.loading || search.error
-          : catalog.loading || (!complete.data && catalog.error) || complete.loading || complete.error || sourceErrors.length > 0) && <p className="muted">当前目录没有插件。</p>}
+          : active.loading || active.error || (showComplete && (complete.loading || complete.error)) || sourceErrors.length > 0) && <p className="muted">当前目录没有插件。</p>}
       {selected && (
         <section className="info-card stack">
           <ReadState {...detail} />
@@ -335,7 +413,7 @@ export function PluginSettings({
                     summary.installed ? 'plugin/uninstall' : 'plugin/install',
                     {
                       projectId: project.id,
-                      pluginId: selected,
+                      ...identity,
                       ...(!summary.installed ? { previewHash: detail.data!.previewHash } : {}),
                     },
                     '操作已受理。请核对重新读取的安装状态，并在 应用或 MCP 中完成所需认证。',
@@ -360,7 +438,7 @@ export function PluginSettings({
           添加市场
         </button>
       </div>
-      {markets.map((market) => (
+      {sources.map((market) => (
         <div className="info-card stack" key={marketKey(market)}>
           <strong>{market.interface?.displayName ?? market.name}</strong>
           <p className="small path">{market.path ?? '远程目录'}</p>

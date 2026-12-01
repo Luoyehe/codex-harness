@@ -4,7 +4,7 @@ import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { createRequire } from 'node:module';
 import type { FormatsPlugin } from 'ajv-formats';
-import { canonical, DeliveryError, jsonBytes, object, type JsonObject, type JsonValue } from './types.js';
+import { canonical, DeliveryError, jsonBytes, object, validateJsonTree, type JsonObject, type JsonValue } from './types.js';
 import { outputSchema } from './structured-output.js';
 import { permissionsWithinRequest } from './permission-grants.js';
 import { isFormMultiple, parseFormDialect, validFormDivisor, type FormDialect } from '../shared/form-formats.js';
@@ -26,6 +26,16 @@ ajv.addSchema({ $id: officialSchemaId, definitions: document.definitions });
 const addFormats = createRequire(import.meta.url)('ajv-formats') as FormatsPlugin;
 export function validateOfficial(name: string, value: JsonValue): void {
   jsonBytes(value);
+  checkOfficialSchema(name, value);
+}
+
+// Only native plugin directory responses use the wider, pre-scanned input frame.
+// Keep the full official schema check before projecting any metadata.
+export function validateNativePluginCatalog(name: 'PluginListResponse' | 'PluginInstalledResponse' | 'PluginSearchResponse', value: JsonValue): void {
+  validateJsonTree(value, 4_000_000);
+  checkOfficialSchema(name, value);
+}
+function checkOfficialSchema(name: string, value: JsonValue): void {
   let validate = validators.get(name);
   if (!validate) {
     if (document.definitions[name]) validate = ajv.getSchema(`${officialSchemaId}#/definitions/${name}`)!;

@@ -1,3 +1,4 @@
+import { preparePluginCatalog } from '../../src/runtime/native-plugin-catalog.js';
 import { fitHistoryImages, NativeMediaEvent } from '../../src/runtime/native-media-event.js';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { mkdtempSync, mkdirSync } from 'node:fs';
@@ -81,6 +82,19 @@ describe('bounded native delivery', () => {
     await rpc.call('fixture/releaseReplies', {});
     expect(await rpc.call('plugin/list', { after: true })).toEqual({ after: true });
   });
+  test('transports and prepares every row of a large unpaginated remote plugin directory', async () => {
+    const rpc = await native();
+    const raw = await rpc.call('plugin/list', { fixtureCatalog: true }, { timeoutMs: 15_000 });
+    const prepared = preparePluginCatalog('PluginListResponse', raw);
+    const rows = (prepared.marketplaces as {plugins: {id:string;remotePluginId:string;keywords:string[];interface:object}[]}[])[0]!.plugins;
+    expect(rows).toHaveLength(17_100);
+    expect(new Set(rows.map(row => row.id)).size).toBe(17_000);
+    expect(new Set(rows.map(row => row.remotePluginId)).size).toBe(17_100);
+    expect(rows.at(-1)?.remotePluginId).toBe('remote-17099');
+    expect(rows[0]!.keywords[0]!.length).toBeLessThan(150);
+    expect(rows[0]!.interface).not.toHaveProperty('longDescription');
+    expect(await flushedEcho(rpc, { afterCatalog: true })).toEqual({ afterCatalog: true });
+  }, 25_000);
   test.each(['oversized', 'dense'])('a catalog response over the %s bound fails only that read', async bound => {
     const rpc = await native();
     const catalog = rpc.call('plugin/list', { holdReply: true, [bound]: true }).catch(error => error);

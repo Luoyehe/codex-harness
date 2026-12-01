@@ -19,10 +19,10 @@ export function integer(value: unknown, label: string, min: number, max: number)
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) throw new DeliveryError('invalid_params', `Invalid ${label}`);
   return value;
 }
-export function jsonBytes(value: unknown, max = LIMITS.frameBytes): string {
+export function validateJsonTree(value: unknown, maxNodes: number): void {
   let nodes = 0;
   const visit = (entry: unknown, depth: number): void => {
-    if (++nodes > 200000 || depth > 64) throw new DeliveryError('capacity', 'JSON structure exceeds budget');
+    if (++nodes > maxNodes || depth > 64) throw new DeliveryError('capacity', 'JSON structure exceeds budget');
     if (typeof entry === 'string') { if (!entry.isWellFormed()) throw new DeliveryError('invalid_unicode', 'Unpaired UTF-16 surrogate'); return; }
     if (entry === null || typeof entry === 'boolean') return;
     if (typeof entry === 'number' && Number.isFinite(entry)) return;
@@ -31,6 +31,9 @@ export function jsonBytes(value: unknown, max = LIMITS.frameBytes): string {
     throw new DeliveryError('invalid_json', 'Value is not JSON');
   };
   visit(value, 0);
+}
+export function jsonBytes(value: unknown, max = LIMITS.frameBytes): string {
+  validateJsonTree(value, 200_000);
   const serialized = JSON.stringify(value);
   if (Buffer.byteLength(serialized) > max) throw new DeliveryError('capacity', 'JSON exceeds byte budget');
   return serialized;

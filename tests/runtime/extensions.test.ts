@@ -48,6 +48,26 @@ describe('extension workflows', () => {
     state.availability = 'DISABLED_BY_ADMIN'; await expect(service.call('plugin/install', { cwd: '/project', pluginId: state.id!, previewHash: shown.previewHash! }, context)).rejects.toMatchObject({ code: 'plugin_unavailable' });
     expect(calls.filter(call => call.write)).toHaveLength(1);
   });
+  test('remote card identity is checked against the native locator and returned details before any mutation', async () => {
+    const first = { ...plugin, source: {type:'remote'}, installed: true, remotePluginId: 'first' };
+    const second = { ...first, remotePluginId: 'second' };
+    let rows = [first, second];
+    const market = () => ({ marketplaces: [{name:'test',path:null,plugins:rows}] });
+    const { service, calls } = setup({
+      'plugin/list': p => (p.marketplaceKinds as string[])?.includes('local') ? { marketplaces: [] } : market(),
+      'plugin/installed': market, 'plugin/read': () => ({ plugin: detail(second) }),
+    });
+    const params = {cwd:'/project', pluginId: plugin.id!, remotePluginId: 'first'};
+    for (const method of ['plugin/read','plugin/install','plugin/uninstall','plugin/skill/read']) {
+      await expect(service.call(method, {...params, ...(method === 'plugin/install' ? {previewHash:'a'.repeat(64)} : method === 'plugin/skill/read' ? {skillName:'demo'} : {})},context))
+        .rejects.toMatchObject({code:'plugin_unavailable'});
+    }
+    rows = [first];
+    await expect(service.call('plugin/read', params,context)).rejects.toMatchObject({code:'plugin_changed'});
+    await expect(service.call('plugin/install', {...params,previewHash:digest(detail(second))},context)).rejects.toMatchObject({code:'plugin_changed'});
+    await expect(service.call('plugin/skill/read',{...params,skillName:'demo'},context)).rejects.toMatchObject({code:'plugin_changed'});
+    expect(calls.filter(c => c.write)).toHaveLength(0);
+  });
   test('configuration writes cannot change provider authority, output paths, profiles or overwrite masked secrets', async () => {
     const { service, calls } = setup({ 'config/batchWrite': { status: 'ok', version: 'v2', filePath: '/native/config.toml', overriddenMetadata: null } });
     for (const key of ['model_provider', 'model_providers', 'openai_base_url', 'chatgpt_base_url', 'profiles', 'sqlite_home', 'log_dir']) await expect(service.call('settings/write', { expectedVersion: 'v1', changes: [{ key, value: 'injected' }] }, context)).rejects.toMatchObject({ delivery: 'not_sent' });
