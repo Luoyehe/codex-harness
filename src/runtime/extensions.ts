@@ -234,7 +234,21 @@ export class Extensions {
     // A local package does not require a ChatGPT account. Only a remote-only
     // selection asks the authenticated catalog for its current identity.
     const matches = () => remoteId === undefined ? found : found.filter(row => row.plugin.remotePluginId === remoteId);
-    if (!matches().length && !installed) inspect(await this.request('plugin/list', { cwds: [cwd], marketplaceKinds: ['vertical', 'workspace-directory', 'shared-with-me', 'created-by-me-remote'] }, 'PluginListParams', 'PluginListResponse'));
+    if (!installed && !matches().length) {
+      // Omit marketplaceKinds exactly as the browser does for its full directory.
+      // The named remote kinds can expose different workspace/search results.
+      let unavailable: DeliveryError | undefined;
+      try {
+        inspect(await this.request('plugin/list', { cwds: [cwd] }, 'PluginListParams', 'PluginListResponse'));
+      } catch (error) {
+        if (!(error instanceof DeliveryError) || !['plugin_read_timeout', 'native_error'].includes(error.code)) throw error;
+        unavailable = error;
+      }
+      if (!matches().length) {
+        inspect(await this.request('plugin/list', { cwds: [cwd], marketplaceKinds: ['vertical', 'workspace-directory', 'shared-with-me', 'created-by-me-remote'] }, 'PluginListParams', 'PluginListResponse'));
+        if (unavailable && !matches().length) throw unavailable;
+      }
+    }
     const candidates = matches(), selected = candidates[0];
     if (!selected) throw new DeliveryError('plugin_unavailable', '当前目录中找不到所选插件，请重新读取。');
     // Read/install address a market and a name; uninstall accepts only the logical ID.

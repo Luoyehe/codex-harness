@@ -48,6 +48,23 @@ describe('extension workflows', () => {
     state.availability = 'DISABLED_BY_ADMIN'; await expect(service.call('plugin/install', { cwd: '/project', pluginId: state.id!, previewHash: shown.previewHash! }, context)).rejects.toMatchObject({ code: 'plugin_unavailable' });
     expect(calls.filter(call => call.write)).toHaveLength(1);
   });
+  test.each(['default', 'filtered', 'filtered after timeout'])('opens a unique card in the %s remote catalog using its discovered market and name', async scope => {
+    const selected = { ...plugin, source: { type: 'remote' }, remotePluginId: 'unique-remote-id' };
+    const scopes: string[] = [];
+    const { service, calls } = setup({
+      'plugin/list': params => {
+        const source = !params.marketplaceKinds ? 'default' : (params.marketplaceKinds as string[]).includes('local') ? 'local' : 'filtered';
+        scopes.push(source);
+        if (scope === 'filtered after timeout' && source === 'default') throw new DeliveryError('plugin_read_timeout', 'fixture timeout');
+        return { marketplaces: source === scope.split(' ')[0] ? [{ name: 'remote-market', path: null, plugins: [selected] }] : [] };
+      },
+      'plugin/read': () => ({ plugin: { ...detail(selected), marketplacePath: null, marketplaceName: 'remote-market' } }),
+    });
+    const result = object(await service.call('plugin/read', { cwd: '/project', pluginId: plugin.id!, remotePluginId: selected.remotePluginId }, context));
+    expect(object(object(result.plugin).summary).remotePluginId).toBe(selected.remotePluginId);
+    expect(scopes).toEqual(scope === 'default' ? ['local', 'default'] : ['local', 'default', 'filtered']);
+    expect(calls.at(-1)?.params).toEqual({ remoteMarketplaceName: 'remote-market', pluginName: plugin.name });
+  });
   test('remote card identity is checked against the native locator and returned details before any mutation', async () => {
     const first = { ...plugin, source: {type:'remote'}, installed: true, remotePluginId: 'first' };
     const second = { ...first, remotePluginId: 'second' };
