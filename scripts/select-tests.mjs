@@ -85,6 +85,8 @@ const sharedConsumers = new Map([
   ['src/shared/form-formats.ts', ['web/tests/prompts.test.tsx', 'web/tests/prompt-fields.test.tsx', 'tests/runtime/service.test.ts', 'tests/runtime/mcp-schema.test.ts']],
   ['src/core/attachment-media.ts', ['web/tests/attachments.test.tsx', 'tests/runtime/attachments.test.ts', 'tests/runtime/visual-routing-native.test.ts',
     'tests/runtime/workflows-native.test.ts', 'tests/runtime/queue-handoff-native.test.ts']],
+  ['src/shared/plugin-timeouts.ts', ['tests/runtime/native.test.ts', 'tests/runtime/extensions.test.ts', 'tests/runtime/extensions-native.test.ts',
+    'web/tests/operations.test.ts', 'web/tests/extensions.test.tsx']],
   ['src/shared/mcp-timeouts.ts', ['tests/runtime/mcp.test.ts', 'tests/runtime/mcp-native.test.ts', 'tests/runtime/native.test.ts',
     'tests/gateway/worker-client.test.ts', 'web/tests/operations.test.ts']],
 ]);

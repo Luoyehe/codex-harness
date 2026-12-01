@@ -20,6 +20,7 @@ test('shared transport, media and form changes select their browser, gateway and
   const inventory = testInventory();
   for (const [file, expected] of [
     ['src/shared/mcp-timeouts.ts', ['tests/runtime/mcp.test.ts', 'tests/runtime/mcp-native.test.ts', 'tests/runtime/native.test.ts', 'tests/gateway/worker-client.test.ts', 'web/tests/operations.test.ts']],
+    ['src/shared/plugin-timeouts.ts', ['tests/runtime/native.test.ts', 'tests/runtime/extensions.test.ts', 'tests/runtime/extensions-native.test.ts', 'web/tests/operations.test.ts', 'web/tests/extensions.test.tsx']],
     ['tests/runtime/process-controller-fixture.ts', ['tests/runtime/cli-diagnostics.test.ts', 'tests/runtime/cli-terminals.test.ts', 'tests/runtime/processes.test.ts']],
     ['tests/runtime/posix-process-fixture.mjs', ['tests/runtime/posix-native.test.ts']],
     ['tests/runtime/history-window-fixture.ts', ['tests/runtime/history-references.test.ts', 'web/tests/conversation-recovery.test.tsx']],
