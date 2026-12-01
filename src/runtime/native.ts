@@ -1,4 +1,5 @@
 import { MANUAL_MCP_DEFAULT_SECONDS, MANUAL_MCP_REPLY_GRACE_MS } from '../shared/mcp-timeouts.js';
+import { readsRemotePluginCatalog, REMOTE_PLUGIN_CATALOG_NATIVE_MS } from '../shared/plugin-timeouts.js';
 import { NativeMediaEvent, type NativeHistoryShape } from './native-media-event.js';
 import { QueueReplyIdentity } from './queue-reply-identity.js';
 import { EventEmitter } from 'node:events';
@@ -9,14 +10,21 @@ import { DiagnosticRedactor } from './redaction.js';
 import { nativeCommand, type NativeLauncher } from './native-launch.js';
 import { posixNative } from './posix-native.js';
 
+const pluginReads = new Set(['plugin/list', 'plugin/installed', 'plugin/search', 'plugin/read', 'plugin/skill/read']);
+// Leave time for the error to reach the browser before its 30-second request deadline.
+const pluginReadTimeoutMs = 25_000;
+
 export interface NativeConfig { bin: string; home: string; cwd: string; env: NodeJS.ProcessEnv; dev?: boolean; isolatedGroup?: boolean; args?: string[]; requestTimeoutMs?: number; launcher?: NativeLauncher; catalogProvider?: string }
 export interface NativeOptions { classifyRejection?: (code: number, message: string) => string | undefined; historyWindowTail?: boolean; historyImageDisplayChars?: number; beforeWrite?: () => void; timeoutMs?: number; onWritten?: () => void }
-interface Pending { historyShape?: NativeHistoryShape | undefined; frameKind?: 'history' | 'queue-read' | 'queue-write' | undefined; id: number; frame: Buffer | null; bytes: number; sent: boolean; flushed: boolean; resolved: boolean; timer: NodeJS.Timeout | null; options: NativeOptions; resolve: (value: JsonValue) => void; reject: (error: Error) => void }
+interface Pending { historyShape?: NativeHistoryShape | undefined; frameKind?: 'plugin-read' | 'history' | 'queue-read' | 'queue-write' | undefined; id: number; frame: Buffer | null; bytes: number; sent: boolean; flushed: boolean; resolved: boolean; timer: NodeJS.Timeout | null; options: NativeOptions; resolve: (value: JsonValue) => void; reject: (error: Error) => void }
 
 /** One process, one protocol epoch. A failed process is never restarted in place. */
 export class NativeRpc extends EventEmitter {
   private child: ChildProcessWithoutNullStreams;
   private pending = new Map<number, Pending>();
+  // Keep only the IDs of overdue reads. The native server may still send these
+  // replies, including large catalogs, long after the caller received its error.
+  private overduePluginReads = new Set<number>();
   private queue: Pending[] = [];
   private nextId = 1;
   private retained = 0;
@@ -48,7 +56,7 @@ export class NativeRpc extends EventEmitter {
     this.child.stdio[3]?.on('error', error => this.fail(error));
     this.child.once('exit', code => { this.exitCode = code; this.fail(new Error('Native process exited')); });
     this.exitPromise = new Promise(resolve => {
-      this.child.once('close', () => { this.exited = true; this.fail(new Error('Native process exited')); this.pending.clear(); this.queue = []; this.retained = 0; this.input = Buffer.alloc(0); this.inputBytes = 0; resolve(); });
+      this.child.once('close', () => { this.exited = true; this.fail(new Error('Native process exited')); this.pending.clear(); this.overduePluginReads.clear(); this.queue = []; this.retained = 0; this.input = Buffer.alloc(0); this.inputBytes = 0; resolve(); });
     });
     this.child.on('error', error => this.fail(error));
     this.child.stdin.on('error', error => this.fail(error));
@@ -68,6 +76,10 @@ export class NativeRpc extends EventEmitter {
   get budget(): { pending: number; retainedBytes: number } { return { pending: this.pending.size, retainedBytes: this.retained }; }
   private request(method: string, params: JsonValue, options: NativeOptions, initializing: boolean): Promise<JsonValue> {
     if (this.failed || (!this.ready && !initializing)) return Promise.reject(new DeliveryError('runtime_unavailable', 'Native runtime is not ready'));
+    const pluginRead = pluginReads.has(method);
+    if (pluginRead && this.pending.size + this.overduePluginReads.size >= LIMITS.pending) {
+      return Promise.reject(new DeliveryError('capacity', '等待读取结果的插件请求已达上限，请稍后再试。'));
+    }
     let frame: Buffer;
     const id = this.nextId++;
     try { frame = Buffer.from(jsonBytes({ id, method, params }) + '\n'); } catch (error) { return Promise.reject(error); }
@@ -76,15 +88,21 @@ export class NativeRpc extends EventEmitter {
       const historyShape = method === 'thread/timeline/list' ? 'timeline' :
         ['thread/items/list', 'thread/items/read'].includes(method) ? 'items' :
         method === 'thread/read' && params && typeof params === 'object' && !Array.isArray(params) && params.includeTurns === true ? 'thread' : undefined;
-      const entry: Pending = { historyShape, frameKind: method === 'thread/queue/list' ? 'queue-read' : ['thread/queue/add','thread/queue/update'].includes(method) ? 'queue-write' : historyShape ? 'history' : undefined, id, frame, bytes: frame.length, sent: false, flushed: false, resolved: false, timer: null, options, resolve, reject };
+      const entry: Pending = { historyShape, frameKind: pluginRead ? 'plugin-read' : method === 'thread/queue/list' ? 'queue-read' : ['thread/queue/add','thread/queue/update'].includes(method) ? 'queue-write' : historyShape ? 'history' : undefined, id, frame, bytes: frame.length, sent: false, flushed: false, resolved: false, timer: null, options, resolve, reject };
       this.pending.set(id, entry); this.retained += entry.bytes; this.queue.push(entry);
       const slowOperation = method === 'mcpServer/tool/call' || method === 'plugin/install';
       const fallback = method === 'mcpServer/tool/call' ? MANUAL_MCP_DEFAULT_SECONDS * 1000 + MANUAL_MCP_REPLY_GRACE_MS :
         method === 'plugin/install' ? 320_000 : (this.config.requestTimeoutMs ?? 30_000);
-      const timeout = options.timeoutMs ?? fallback;
+      const pluginDeadline = readsRemotePluginCatalog(method, params) ? REMOTE_PLUGIN_CATALOG_NATIVE_MS : pluginReadTimeoutMs;
+      const timeout = options.timeoutMs ?? (pluginRead ? Math.min(this.config.requestTimeoutMs ?? pluginDeadline, pluginDeadline) : fallback);
       if (timeout > 0) entry.timer = setTimeout(() => {
         if (entry.resolved) return;
-        if (entry.sent && slowOperation) {
+        if (entry.flushed && pluginRead) {
+          this.overduePluginReads.add(entry.id);
+          entry.resolved = true;
+          reject(new DeliveryError('plugin_read_timeout', '插件市场读取超时，请稍后重新读取。'));
+          this.release(entry);
+        } else if (entry.sent && slowOperation) {
           entry.resolved = true;
           reject(new DeliveryError('timeout', '此操作已提交但结果尚未确认，请核对原回执。', 'unknown'));
           this.release(entry);
@@ -129,6 +147,11 @@ export class NativeRpc extends EventEmitter {
       this.pump();
     });
   }
+  private rejectPluginCapacity(entry: Pending): void {
+    entry.resolved = true;
+    entry.reject(new DeliveryError('capacity', '插件市场返回的内容过大，请缩小搜索范围。'));
+    this.release(entry);
+  }
   private finishOversizedQueue(entry: Pending, reader: QueueReplyIdentity): void {
     entry.resolved = true;
     entry.reject(new DeliveryError('queue_frame_unconfirmed', '原生待办回执超过传输容量。请核对原操作、会话内容和队列，勿重复提交。', 'unknown', reader.proof()));
@@ -168,16 +191,19 @@ export class NativeRpc extends EventEmitter {
       }
       if (this.inputBytes + piece.length > LIMITS.frameBytes) {
         // This pinned server prefixes successful responses with their numeric ID.
-        // Only positively identified reads and queue replies are drained. An oversized
-        // mutation reply cannot prove its exact identity, so its outcome stays unknown.
+        // Drain known plugin reads (including overdue ones), history reads, and
+        // identified queue replies. Other oversized frames retain their existing fatal handling.
         const prefix = (this.inputBytes ? this.input.subarray(0, Math.min(this.inputBytes, 128)) : piece.subarray(0, 128)).toString('ascii');
-        const match = /^\{"id":([0-9]+),"result":/.exec(prefix);
-        const entry = match ? this.pending.get(Number(match[1])) : undefined;
-        if (!entry && NativeMediaEvent.matches(prefix)) {
+        const match = /^\{"id":([0-9]+),"(result|error)":/.exec(prefix);
+        const responseId = match ? Number(match[1]) : undefined;
+        const entry = responseId === undefined ? undefined : this.pending.get(responseId);
+        if (responseId !== undefined && (this.overduePluginReads.delete(responseId) || (entry?.frameKind === 'plugin-read' && entry.sent))) {
+          if (entry && !entry.resolved) this.rejectPluginCapacity(entry);
+        } else if (!entry && NativeMediaEvent.matches(prefix)) {
           this.mediaEvent = new NativeMediaEvent();
           this.mediaEvent.update(this.input.subarray(0, this.inputBytes)); this.mediaEvent.update(piece);
           if (newline >= 0 && !this.finishMediaEvent()) return;
-        } else if (!entry?.frameKind || !entry.sent || entry.resolved) {
+        } else if (match?.[2] !== 'result' || !entry?.frameKind || !entry.sent || entry.resolved) {
           this.fail(new Error('Native frame exceeds byte budget')); return;
         } else if (entry.frameKind === 'history' && entry.options.historyImageDisplayChars) {
           const reader = new NativeMediaEvent();
@@ -210,15 +236,21 @@ export class NativeRpc extends EventEmitter {
       try {
         const decoded = new TextDecoder('utf-8', { fatal: true }).decode(line);
         const message = JSON.parse(decoded) as Record<string, unknown>;
-        jsonBytes(message);
         if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid native frame');
+        const responseId = typeof message.id === 'number' && !('method' in message) ? message.id : undefined;
+        if (responseId !== undefined && this.overduePluginReads.delete(responseId)) continue;
+        const entry = responseId === undefined ? undefined : this.pending.get(responseId);
+        try { jsonBytes(message); }
+        catch (error) {
+          if (entry?.frameKind !== 'plugin-read' || !entry.sent || entry.resolved || !(error instanceof DeliveryError) || error.code !== 'capacity') throw error;
+          this.rejectPluginCapacity(entry); continue;
+        }
         if (typeof message.method === 'string') {
           if (typeof message.id === 'string' || typeof message.id === 'number') this.emit('request', message);
           else this.emit('notification', message);
           continue;
         }
-        if (typeof message.id !== 'number') continue;
-        const entry = this.pending.get(message.id); if (!entry || entry.resolved) continue;
+        if (!entry || entry.resolved) continue;
         if ('error' in message) {
           const nativeError = message.error as Record<string, unknown>;
           if ('result' in message || !nativeError || typeof nativeError !== 'object' || Array.isArray(nativeError) || typeof nativeError.code !== 'number' || !Number.isSafeInteger(nativeError.code) || typeof nativeError.message !== 'string') throw new Error('Invalid native error response');

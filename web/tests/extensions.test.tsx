@@ -135,6 +135,55 @@ function catalogResult(call: Call, extra = {}) {
         marketplaceLoadErrors: [],
       };
 }
+it('keeps local plugins usable through a slow or failed default catalog and retries only on request', async () => {
+  let rejectRemote!: () => void;
+  let attempts = 0;
+  const local = { name: 'local-market', path: '/native/catalog', plugins: [plugin({ keywords: undefined, interface: null })] };
+  const remote = { name: 'remote-market', path: null, plugins: [plugin({ id: 'remote-one', name: 'Remote Tool', interface: null })] };
+  const { api, calls } = routed(call => {
+    if (call.params.marketplaceKinds) return { marketplaces: [local] };
+    if (++attempts === 1) return new Promise((_resolve, reject) => { rejectRemote = () => reject(new Error('unavailable')); });
+    return { marketplaces: [local, remote] };
+  });
+  const settings = props(api);
+  const panel = render(<PluginSettings {...settings} />);
+  const localCard = await screen.findByRole('button', { name: /local-market ·/ });
+  expect(screen.getByText('正在读取远程插件目录…')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
+  expect(calls.map(call => call.params)).toEqual([
+    { projectId: project.id, marketplaceKinds: ['local'] }, { projectId: project.id },
+  ]);
+  await act(async () => rejectRemote());
+  expect((await screen.findByRole('alert')).textContent).toContain('远程插件目录读取失败');
+  expect(localCard.isConnected).toBe(true);
+  panel.rerender(<PluginSettings {...settings} />);
+  expect(attempts).toBe(1);
+  fireEvent.click(screen.getByRole('button', { name: '重试完整目录' }));
+  await screen.findByRole('button', { name: /Remote Tool/ });
+  expect(screen.getAllByRole('button', { name: /local-market ·/ })).toHaveLength(1);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(attempts).toBe(2);
+  expect(settings.onChanged).not.toHaveBeenCalled();
+});
+it('isolates installed plugins from an outstanding catalog read and refreshes just the selected view', async () => {
+  let finish!: (result: unknown) => void;
+  const { api, calls } = routed(call => {
+    if (call.method === 'plugin/installed') return { marketplaces: [], marketplaceLoadErrors: [] };
+    if (call.params.marketplaceKinds) return catalogResult(call);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const settings = props(api);
+  render(<PluginSettings {...settings} />);
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  fireEvent.click(screen.getByRole('button', { name: '已安装' }));
+  await screen.findByText('当前目录没有插件。');
+  await act(async () => finish(catalogResult({ method: 'plugin/list', params: {} })));
+  expect(screen.queryByRole('button', { name: /Design Tools/ })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
+  expect(settings.onChanged).not.toHaveBeenCalled();
+  await waitFor(() => expect(calls.filter(call => call.method === 'plugin/installed')).toHaveLength(2));
+  expect(calls.filter(call => call.method === 'plugin/list')).toHaveLength(2);
+});
 it('requires reviewing the selected plugin and submits the exact preview hash', async () => {
   const { api, calls } = routed((call) => catalogResult(call));
   render(<PluginSettings {...props(api)} />);

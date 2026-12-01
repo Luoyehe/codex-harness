@@ -18,6 +18,20 @@ beforeEach(() => {
   vi.unstubAllGlobals();
 });
 afterEach(() => vi.restoreAllMocks());
+it('gives remote plugin catalogs time to finish while local and installed reads keep the ordinary deadline', async () => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true, result: {} }))));
+  const api = new Api();
+  for (const [method, params, deadline] of [
+    ['plugin/list', {}, 70_000],
+    ['plugin/list', { marketplaceKinds: ['local', 'vertical'] }, 70_000],
+    ['plugin/list', { marketplaceKinds: ['local'] }, 30_000],
+    ['plugin/installed', {}, 30_000],
+  ] as const) {
+    await api.call(method, params);
+    expect(timeout).toHaveBeenLastCalledWith(deadline);
+  }
+});
 it('waits for explicit conversion without changing normal deadlines or repeating unknown work', async () => {
   const timeout = vi.spyOn(AbortSignal, 'timeout');
   const request = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, result: {} })));

@@ -1,3 +1,4 @@
+import { readsRemotePluginCatalog, REMOTE_PLUGIN_CATALOG_BROWSER_MS } from '../../src/shared/plugin-timeouts';
 import { MANUAL_MCP_BROWSER_WAIT_MS } from '../../src/shared/mcp-timeouts';
 import { operationId, uuid } from './ids';
 import { workspaceErrorMessage } from './workspace';
@@ -288,7 +289,8 @@ export class Api {
       generation = this.sessionGeneration;
     // Copying and verifying long history can take time. Wait for the gateway's
     // 350s receipt deadline; a lost result must never trigger another conversion.
-    const timeout = method === 'mcp/tool/call' ? MANUAL_MCP_BROWSER_WAIT_MS :
+    const timeout = readsRemotePluginCatalog(method, params) ? REMOTE_PLUGIN_CATALOG_BROWSER_MS :
+      method === 'mcp/tool/call' ? MANUAL_MCP_BROWSER_WAIT_MS :
       ['thread/convert', 'plugin/install'].includes(method) ? 360_000 : [
       'import/apply',
       'workspace/worktree/create',

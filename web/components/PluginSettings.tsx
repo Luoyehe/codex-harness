@@ -45,10 +45,19 @@ export function PluginSettings({
     (signal) =>
       api.call<PluginListResponse>(
         view === 'installed' ? 'plugin/installed' : 'plugin/list',
-        { projectId: project.id },
+        { projectId: project.id, ...(view === 'catalog' ? { marketplaceKinds: ['local'] } : {}) },
         signal,
       ),
     visible && view !== 'search',
+    true,
+  );
+  // The native default catalog includes local markets and any enabled remote catalog.
+  // Render the cheaper local read first, then let that default request add its results.
+  const complete = useResource(
+    key,
+    (signal) => api.call<PluginListResponse>('plugin/list', { projectId: project.id }, signal),
+    visible && view === 'catalog' && Boolean(catalog.data || catalog.error),
+    true,
   );
   const search = usePaged<PluginSearchResult>(
     api,
@@ -84,16 +93,30 @@ export function PluginSettings({
   }, [selected, detail.data?.previewHash]);
   useEffect(() => { setConsent(false); setMarketConsent(false); setMarketAction(undefined); },
     [visible, enabled, epoch]);
+  const marketKey = (market: PluginListResponse['marketplaces'][number]) => JSON.stringify([market.name, market.path]);
+  const localMarkets = catalog.data?.marketplaces ?? [], allMarkets = complete.data?.marketplaces ?? [];
+  const ordered = complete.loading || complete.error ? [...allMarkets, ...localMarkets] : [...localMarkets, ...allMarkets];
+  const markets = [...new Map(ordered.map(market => [marketKey(market), market])).values()];
+  const sourceErrors = complete.data?.marketplaceLoadErrors ?? catalog.data?.marketplaceLoadErrors ?? [];
+  function refreshView() {
+    if (view === 'search') search.refresh();
+    else {
+      catalog.refresh();
+      if (view === 'catalog' && (catalog.data || catalog.error)) complete.refresh();
+    }
+    if (selected) detail.refresh();
+    if (skill) contents.refresh();
+  }
   const rows =
     view === 'search'
       ? search.items
-      : (catalog.data?.marketplaces.flatMap((market) =>
+      : markets.flatMap((market) =>
           market.plugins.map((plugin) => ({
             plugin,
             marketplaceName: market.name,
             marketplacePath: market.path,
           })),
-        ) ?? []);
+        );
   const plugin = detail.data?.plugin,
     summary = plugin?.summary;
   const installable =
@@ -112,7 +135,7 @@ export function PluginSettings({
       onSubmitCapture={(event) => { if (!visible) { event.preventDefault(); event.stopPropagation(); } }}>
       <div className="section-heading">
         <h3>插件与市场</h3>
-        <button className="button small" onClick={action.refresh}>
+        <button className="button small" disabled={view === 'search' ? search.loading : catalog.loading || complete.loading} onClick={refreshView}>
           重新读取
         </button>
       </div>
@@ -172,25 +195,29 @@ export function PluginSettings({
           搜索
         </button>
       </form>
-      <ReadState
-        loading={view === 'search' ? search.loading : catalog.loading}
-        error={view === 'search' ? search.error : catalog.error}
-      />
-      {catalog.data?.marketplaceLoadErrors.map((error, index) => (
+      {view === 'catalog' ? <>
+        {catalog.loading && <p className="muted" role="status">正在读取本地插件目录…</p>}
+        {catalog.error && !complete.data && <p className="error" role="alert">本地插件目录读取失败。{catalog.error}</p>}
+        {complete.loading && <p className="muted" role="status">正在读取远程插件目录…</p>}
+        {complete.error && <p className="error" role="alert">远程插件目录读取失败。{complete.error}</p>}
+        {!complete.loading && (complete.error || (complete.data && sourceErrors.length > 0)) &&
+          <button className="button small" onClick={complete.refresh}>重试完整目录</button>}
+      </> : <ReadState {...(view === 'search' ? search : catalog)} />}
+      {sourceErrors.map((error, index) => (
         <p className="error" role="alert" key={index}>
           {error.message}
         </p>
       ))}
       <div className="extension-cards">
-        {rows.map(({ plugin: item, marketplaceName }) => (
+        {rows.map(({ plugin: item, marketplaceName, marketplacePath }) => (
           <button
             className={`extension-card ${selected === item.id ? 'selected' : ''}`}
-            key={`${marketplaceName}:${item.id}`} aria-pressed={selected === item.id}
+            key={JSON.stringify([marketplaceName, marketplacePath, item.id])} aria-pressed={selected === item.id}
             onClick={() => setSelected(item.id)}
           >
             <strong>{item.interface?.displayName ?? item.name}</strong>
             <span className="small">
-              {item.interface?.shortDescription ?? item.keywords.join(' · ')}
+              {item.interface?.shortDescription ?? item.keywords?.join(' · ')}
             </span>
             <span className="small muted">
               {marketplaceName} · {item.installed ? '已安装' : '未安装'} ·{' '}
@@ -207,7 +234,7 @@ export function PluginSettings({
       {!rows.length &&
         !(view === 'search'
           ? search.loading || search.error
-          : catalog.loading || catalog.error) && <p className="muted">当前目录没有插件。</p>}
+          : catalog.loading || (!complete.data && catalog.error) || complete.loading || complete.error || sourceErrors.length > 0) && <p className="muted">当前目录没有插件。</p>}
       {selected && (
         <section className="info-card stack">
           <ReadState {...detail} />
@@ -333,8 +360,8 @@ export function PluginSettings({
           添加市场
         </button>
       </div>
-      {catalog.data?.marketplaces.map((market) => (
-        <div className="info-card stack" key={market.name}>
+      {markets.map((market) => (
+        <div className="info-card stack" key={marketKey(market)}>
           <strong>{market.interface?.displayName ?? market.name}</strong>
           <p className="small path">{market.path ?? '远程目录'}</p>
           <div className="inline wrap">

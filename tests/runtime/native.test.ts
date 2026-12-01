@@ -5,7 +5,7 @@ import path from 'node:path';
 import { QueueReplyIdentity } from '../../src/runtime/queue-reply-identity.js';
 import { createHash } from 'node:crypto';
 import { NativeRpc } from '../../src/runtime/native.js';
-import { DeliveryError, type JsonValue } from '../../src/runtime/types.js';
+import { DeliveryError, LIMITS, type JsonValue } from '../../src/runtime/types.js';
 import { validateOfficial } from '../../src/runtime/validation.js';
 import * as nativeLaunch from '../../src/runtime/native-launch.js';
 
@@ -44,6 +44,49 @@ describe('bounded native delivery', () => {
     expect(writes).toBe(1); expect(rpc.connected).toBe(false);
     await expect(rpc.call('echo', {})).rejects.toMatchObject({ delivery: 'not_sent' });
     await rpc.close(); expect(rpc.budget.retainedBytes).toBe(0);
+  });
+  test('gives remote catalog reads more time than local reads while honoring explicit shorter deadlines', async () => {
+    const rpc = await native();
+    delete rpc.config.requestTimeoutMs;
+    const timeout = vi.spyOn(globalThis, 'setTimeout');
+    await rpc.call('plugin/list', {});
+    expect(timeout).toHaveBeenCalledWith(expect.any(Function), 60_000);
+    timeout.mockClear();
+    await rpc.call('plugin/list', { marketplaceKinds: ['local'] });
+    expect(timeout).toHaveBeenCalledWith(expect.any(Function), 25_000);
+    timeout.mockClear();
+    await rpc.call('plugin/list', {}, { timeoutMs: 500 });
+    expect(timeout).toHaveBeenCalledWith(expect.any(Function), 500);
+  });
+  test.each(['plugin/list', 'plugin/installed', 'plugin/search', 'plugin/read', 'plugin/skill/read'])('a stalled %s leaves an in-flight turn and later replies intact', async method => {
+    const rpc = await native();
+    const turn = rpc.call('turn/start', { holdReply: true }).catch(error => error);
+    const request = rpc.call(method, { holdReply: true, oversized: method === 'plugin/list' }, { timeoutMs: 25 });
+    await expect(request).rejects.toMatchObject({ code: 'plugin_read_timeout' });
+    expect(rpc.connected).toBe(true);
+    expect(await rpc.call('echo', { duringTurn: true })).toEqual({ duringTurn: true });
+    await rpc.call('fixture/releaseReplies', {});
+    expect(await turn).toEqual({ late: 'turn/start' });
+    expect(await flushedEcho(rpc, { afterLateReply: true })).toEqual({ afterLateReply: true });
+    expect(rpc.budget).toEqual({ pending: 0, retainedBytes: 0 });
+  });
+  test('overdue catalog reads have a bounded budget without blocking chat, and release their slots on late replies', async () => {
+    const rpc = await native();
+    const requests = Array.from({ length: LIMITS.pending }, () =>
+      rpc.call('plugin/list', { holdReply: true }, { timeoutMs: 80 }).catch(error => error));
+    for (const error of await Promise.all(requests)) expect(error).toMatchObject({ code: 'plugin_read_timeout' });
+    expect(rpc.budget).toEqual({ pending: 0, retainedBytes: 0 });
+    await expect(rpc.call('plugin/list', {})).rejects.toMatchObject({ code: 'capacity' });
+    expect(await rpc.call('turn/start', { between: true })).toEqual({ between: true });
+    await rpc.call('fixture/releaseReplies', {});
+    expect(await rpc.call('plugin/list', { after: true })).toEqual({ after: true });
+  });
+  test.each(['oversized', 'dense'])('a catalog response over the %s bound fails only that read', async bound => {
+    const rpc = await native();
+    const catalog = rpc.call('plugin/list', { holdReply: true, [bound]: true }).catch(error => error);
+    await rpc.call('fixture/releaseReplies', {});
+    expect(await catalog).toMatchObject({ code: 'capacity' });
+    expect(await flushedEcho(rpc, { afterCatalog: true })).toEqual({ afterCatalog: true });
   });
   test.each(['mcpServer/tool/call', 'plugin/install'])('sent %s times out in isolation and ignores its late reply', async method => {
     const rpc = await native(); let writes = 0;

@@ -13,13 +13,18 @@ lines.on('line', line => {
   if (['thread/queue/list','thread/queue/update','thread/queue/add'].includes(m.method) && m.params.threadId === 'large') {
     send({ id: m.id, result: { data: [{ input: [{ type: 'text', text: 'x'.repeat(13 * 1024 * 1024), text_elements: [] }] }], nextCursor: null } }); return;
   }
-  if (['mcpServer/tool/call', 'plugin/install'].includes(m.method) && m.params.holdReply) {
-    heldReplies.push({ id: m.id, method: m.method });
+  if (m.params?.holdReply) {
+    heldReplies.push({ id: m.id, method: m.method, oversized: m.params.oversized, dense: m.params.dense });
     return;
   }
   if (m.method === 'fixture/releaseReplies') {
     const held = heldReplies.splice(0);
-    for (const request of held) send({ id: request.id, result: { late: request.method } });
+    for (const request of held) {
+      let result = { late: request.method };
+      if (request.oversized) result = { text: 'x'.repeat(13 * 1024 * 1024) };
+      if (request.dense) result = { plugins: Array(200_001).fill(0) };
+      send({ id: request.id, result });
+    }
     send({ id: m.id, result: { released: held.map(request => request.method) } });
     return;
   }
