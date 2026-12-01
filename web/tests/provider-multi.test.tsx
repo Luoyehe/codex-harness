@@ -145,6 +145,37 @@ it('an explicit refresh synchronizes exactly the selected provider', async () =>
   });
 });
 
+it('rereads the saved Coding Plan directory and displays newly discovered models without changing the default', async () => {
+  const api = fixtureApi();
+  const revision = 'c'.repeat(32);
+  const updated = { ...registry, revision, connections: registry.connections.map(row => row.id !== id ? row : {
+    ...row, models: [...row.models, { id: 'glm-5.4', defaultEffort: 'high', efforts: ['high'] }],
+  }) };
+  let persisted: typeof registry | typeof updated = registry;
+  vi.mocked(api.call).mockImplementation(async method =>
+    method === 'system/provider/read' ? persisted : { data: [], nextCursor: null });
+  vi.mocked(api.mutate).mockImplementation(async () => {
+    persisted = updated;
+    // The real compact receipt contains no model rows. Only a fresh read can display the update.
+    return { kind: 'zhipu-coding', providerId: id, revision, source: 'provider', applied: true, requiresConfirmation: false };
+  });
+  const onChanged = vi.fn();
+  render(<ProviderSettings api={api} epoch="a" onChanged={onChanged} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Coding Plan' }));
+  await screen.findByText('glm-5.3', { selector: 'li strong' });
+  expect(screen.queryByText('glm-5.4', { selector: 'li strong' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '发现模型' }));
+  await screen.findByText('glm-5.4', { selector: 'li strong' });
+  expect(screen.getByText('glm-5.3', { selector: 'li strong' })).toBeTruthy();
+  expect(screen.getByLabelText('默认模型 ID')).toHaveProperty('value', 'glm-5.3');
+  expect(screen.getByRole('button', { name: 'Coding Plan' }).getAttribute('aria-pressed')).toBe('true');
+  expect(api.mutate).toHaveBeenCalledExactlyOnceWith('system/models/refresh', {
+    expectedRevision: registry.revision, providerId: id, automatic: true,
+  });
+  expect(vi.mocked(api.call).mock.calls.filter(([method]) => method === 'system/provider/read')).toHaveLength(2);
+  expect(onChanged).toHaveBeenCalledOnce();
+});
+
 it('does not revive an old directory write after leaving and returning to the same provider', async () => {
   let finish!: (value: typeof registry) => void;
   const api = fixtureApi();
