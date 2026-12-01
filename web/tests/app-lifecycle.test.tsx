@@ -3,6 +3,7 @@ import { IDBObjectStore } from 'fake-indexeddb';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { enabledButton } from './enabled-button';
+import { readFileSync } from 'node:fs';
 import { Api, RpcError } from '../lib/api';
 import * as operationStorage from '../lib/operations';
 import { App } from '../App';
@@ -446,7 +447,11 @@ it('keeps a removed-provider chat readable and explains why conversion needs its
   expect(f.count('turn/start')).toBe(0); expect(f.count('conversation/start')).toBe(0);
   expect(readDraft('t').text).toBe('keep the existing chat draft');
 });
-it('closes the action menu and gives each tool the main region while retaining pending answers', async () => {
+it('closes the action menu and gives each tool the main region while retaining pending answers', async ({ onTestFinished }) => {
+  const style = document.createElement('style');
+  style.textContent = readFileSync('web/styles.css', 'utf8');
+  document.head.append(style);
+  onTestFinished(() => style.remove());
   const f = await fixture();
   await act(async () =>
     f.sockets[0]!.onmessage({
@@ -471,6 +476,7 @@ it('closes the action menu and gives each tool the main region while retaining p
   fireEvent.click(screen.getByRole('button', { name: '下一步建议' }));
   const heading = await screen.findByRole('heading', { name: '下一步建议' });
   await waitFor(() => expect(document.activeElement).toBe(heading));
+  expect(getComputedStyle(heading).outline).toBe('none');
   expect(menu.open).toBe(false);
   expect(document.querySelector('.conversation-scroll')).toBeNull();
   expect(screen.queryByRole('textbox', { name: '给 Codex 的消息' })).toBeNull();
@@ -481,6 +487,7 @@ it('closes the action menu and gives each tool the main region while retaining p
   await waitFor(() =>
     expect(document.activeElement).toBe(document.querySelector('.workspace-body[data-panel=chat]')),
   );
+  expect(getComputedStyle(document.activeElement!).outline).toBe('none');
   expect((screen.getByLabelText('Context：答案') as HTMLInputElement).value).toBe(
     'Unsubmitted human answer',
   );

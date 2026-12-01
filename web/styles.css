@@ -642,6 +642,11 @@ hr {
   flex-direction: column;
   position: relative;
 }
+/* Navigation moves focus here for reading without opening the keyboard. */
+.workspace-body[tabindex="-1"]:focus,
+.workspace-body :is(h2, h3)[tabindex="-1"]:focus {
+  outline: none;
+}
 .conversation-viewport {
   position: relative;
   display: flex;
