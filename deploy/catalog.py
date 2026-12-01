@@ -41,8 +41,12 @@ def parse_ids(data: bytes) -> list[dict]:
     require(len(data) <= MAX_CATALOG_BYTES, "Provider catalog exceeds 1 MiB", "catalog_budget")
     try:
         document = json.loads(data)
-    except (UnicodeError, ValueError) as exc:
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise DeployError("catalog_invalid", "Provider returned invalid catalog JSON") from exc
+    return sorted(parse_model_entries(document), key=lambda item: item["id"])
+
+
+def parse_model_entries(document: dict) -> list[dict]:
     require(isinstance(document, dict) and document.get("has_more") is not True,
             "Provider catalog is not a complete single bounded response", "catalog_invalid")
     items = document.get("data", document.get("models"))
@@ -84,32 +88,39 @@ def parse_ids(data: bytes) -> list[dict]:
         if isinstance(item.get("base_instructions"), str) and item["base_instructions"]:
             model["instructions"] = item["base_instructions"]
         models.append(model)
-    return sorted(models, key=lambda item: item["id"])
+    return models
 
 
 def fetch_ids(current: dict) -> list[dict]:
-    with deadline():
-        return _fetch_ids(current)
-
-
-def _fetch_ids(current: dict) -> list[dict]:
     require(current.get("kind") in ("responses", "zhipu-coding"), "This provider uses the native catalog")
-    url = urlsplit(provider_url(current["baseUrl"], current.get("apiKey", ""), current.get("allowInsecureHttp", False)))
-    path = url.path.rstrip("/") + "/models"
+    api_key = current.get("apiKey", "")
+    base = provider_url(current["baseUrl"], api_key, current.get("allowInsecureHttp", False))
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    status, data = fetch_catalog_response(base + "/models", headers)
+    require(status not in (401, 403), "模型目录授权失败，请检查该供应商的 API Key 与套餐权限。", "catalog_unauthorized")
+    require(status not in (404, 405), "该供应商没有提供兼容的模型目录接口。", "catalog_not_supported")
+    require(status == 200, "模型目录请求失败；请检查供应商状态和服务地址。", "catalog_http")
+    return parse_ids(data)
+
+
+def fetch_catalog_response(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+    """Bound the complete request, including DNS. Never follow a Location header."""
+    with deadline():
+        return _fetch_catalog_response(url, headers)
+
+
+def _fetch_catalog_response(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+    target = urlsplit(url)
     started = time.monotonic()
-    connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    connection = connection_type(url.hostname, url.port or (443 if url.scheme == "https" else 80), timeout=10)
+    connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    connection = connection_type(target.hostname, target.port, timeout=10)
     try:
-        headers = {"Accept": "application/json", "User-Agent": "codex-harness-model-discovery/1", "Connection": "close"}
-        if current.get("apiKey"):
-            headers["Authorization"] = "Bearer " + current["apiKey"]
-        connection.request("GET", path, headers=headers)
+        connection.request("GET", target.path, headers={**headers, "User-Agent": "codex-harness-model-discovery/1", "Connection": "close"})
         response = connection.getresponse()
-        # http.client deliberately does not follow Location. No credential can be
-        # forwarded to a redirection target, including a same-host redirect.
-        require(response.status not in (401, 403), "模型目录授权失败，请检查该供应商的 API Key 与套餐权限。", "catalog_unauthorized")
-        require(response.status not in (404, 405), "该供应商没有提供兼容的模型目录接口。", "catalog_not_supported")
-        require(response.status == 200, "模型目录请求失败；请检查供应商状态和服务地址。", "catalog_http")
+        if response.status != 200:
+            return response.status, b""
         length = response.getheader("Content-Length")
         require(length is None or (length.isdigit() and int(length) <= MAX_CATALOG_BYTES), "Catalog Content-Length exceeds budget", "catalog_budget")
         pieces, count = [], 0
@@ -121,7 +132,8 @@ def _fetch_ids(current: dict) -> list[dict]:
             pieces.append(piece)
             count += len(piece)
             require(count <= MAX_CATALOG_BYTES, "Provider catalog exceeds 1 MiB", "catalog_budget")
-        return parse_ids(b"".join(pieces))
+        require(length is None or count == int(length), "Incomplete provider catalog response", "catalog_unavailable")
+        return response.status, b"".join(pieces)
     except (OSError, http.client.HTTPException, ValueError) as exc:
         raise DeployError("catalog_unavailable", "Provider catalog request did not complete") from exc
     finally:

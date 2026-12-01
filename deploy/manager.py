@@ -609,20 +609,25 @@ class Manager:
                         "modelProvider": provider_id(row), "source": "native", "applied": False, "requiresConfirmation": False}
             if "models" in params:
                 require(params.get("confirmCapabilities") is True, "Confirm the model capabilities before applying the catalog", "confirmation_required")
-                value = validate_catalog({"expectedRevision": row["settings"]["revision"], "models": params["models"]}, row["settings"])
+                value = validate_catalog({"expectedRevision": row["settings"]["revision"], "models": params["models"]},
+                                         row["settings"], administrator_confirmed=True)
             else:
                 value = apply_discovery(row["settings"])
-            updated = replace_settings(current, row["id"], value)
-            result = self.provider_change({"expectedRevision": current["revision"]}, prepared=updated)
+            if value == row["settings"]:
+                result = self.providers.public(current)
+            else:
+                updated = replace_settings(current, row["id"], value)
+                result = self.provider_change({"expectedRevision": current["revision"]}, prepared=updated)
             return {**result, **redacted(value), "revision": result["revision"], "providerId": row["id"],
                     "modelProvider": provider_id(row), "source": "provider", "applied": True, "requiresConfirmation": False}
         require("confirmCapabilities" not in params, "Confirmation requires a model catalog")
         if current["kind"] in ("chatgpt", "chatgpt-gateway", "bedrock-runtime", "bedrock-mantle"):
             return {**redacted(current), "source": "native", "applied": False, "requiresConfirmation": False}
-        from .provider_catalogs import discover
+        from .provider_catalogs import discover, ZHIPU_SOURCE
         models, source = discover(current)
         require(self.providers.read()["revision"] == current["revision"], "Provider changed during discovery", "revision_conflict")
-        return {**redacted(current), "models": models, "source": source, "applied": False, "requiresConfirmation": True,
+        return {**redacted(current), "models": models, "source": "provider", "applied": False, "requiresConfirmation": True,
+                **({"catalogSource": ZHIPU_SOURCE} if source == "vendor-documentation" else {}),
                 "notice": "These model IDs are unverified. Confirm Responses/tool compatibility and reasoning settings before applying."}
 
     def restart(self) -> dict:

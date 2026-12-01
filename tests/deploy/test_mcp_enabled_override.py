@@ -169,6 +169,9 @@ class ManagedSwitchLifecycle(unittest.TestCase):
         self.manager = Manager(self.layout, Mock(), worker_gid=os.getgid())
         for method in ("require_service_ownership", "refresh_main_units", "healthy"):
             self.enterContext(patch.object(self.manager, method))
+        self.enterContext(patch("deploy.provider_catalogs.zhipu_documented_models", return_value=[
+            {"id": "fixture-model", "defaultEffort": None, "efforts": []},
+        ]))
         store = self.manager.providers
         self.providers = store.root
         self.system = store.root / "current/config.toml"
@@ -181,6 +184,17 @@ class ManagedSwitchLifecycle(unittest.TestCase):
 
     def add_plan(self):
         return self.change(providerId="new", kind="zhipu-coding", apiKey="offline-fixture")["connections"][-1]["id"]
+
+    def test_unchanged_model_discovery_keeps_the_worker_and_mcp_configuration_running(self):
+        ident = self.add_plan()
+        original = self.manager.providers.read()
+        self.manager.system.reset_mock()
+        result = self.manager.refresh_models({"expectedRevision": original["revision"], "providerId": ident, "automatic": True})
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["revision"], original["revision"])
+        self.assertEqual(self.manager.providers.read(), original)
+        self.manager.system.stop.assert_not_called()
+        self.manager.system.start.assert_not_called()
 
     def state(self, home=None):
         return switches.read(home or self.home, system=self.system, providers=self.providers)

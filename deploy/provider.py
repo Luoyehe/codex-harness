@@ -118,13 +118,14 @@ def validate_provider(params: dict, current: dict) -> dict:
     return result
 
 
-def validate_catalog(params: dict, current: dict) -> dict:
+def validate_catalog(params: dict, current: dict, *, administrator_confirmed: bool = False) -> dict:
     require(isinstance(params, dict) and set(params) == {"expectedRevision", "models"}, "Invalid catalog parameters")
     require(params["expectedRevision"] == current["revision"], "Provider changed; read again", "revision_conflict")
     models = params["models"]
     require(isinstance(models, list) and len(models) <= 1000, "Invalid model catalog")
     seen = set()
     cleaned = []
+    previous = {row["id"]: row for row in current.get("models", [])} if administrator_confirmed else {}
     for model in models:
         require(isinstance(model, dict) and {"id", "defaultEffort", "efforts"} <= set(model) and not set(model) -
                 {"id", "defaultEffort", "efforts", "inputModalities", "contextWindow", "supportsTools", "instructions", "toolsSource"}, "Invalid model metadata")
@@ -149,9 +150,14 @@ def validate_catalog(params: dict, current: dict) -> dict:
         require(isinstance(instructions, str) and 0 < len(instructions.encode()) <= 65536 and "\x00" not in instructions, "Invalid model instructions")
         source = model.get("toolsSource")
         require(source is None or source in ("provider", "configured", "administrator"), "Invalid tool capability source")
-        cleaned.append({"id": ident, "defaultEffort": default, "efforts": efforts,
-                        "inputModalities": sorted(set(modalities)), "contextWindow": context, "supportsTools": tools, "instructions": instructions,
-                        **({"toolsSource": source} if source else {})})
+        row = {"id": ident, "defaultEffort": default, "efforts": efforts,
+               "inputModalities": sorted(set(modalities)), "contextWindow": context,
+               "supportsTools": tools, "instructions": instructions}
+        if administrator_confirmed:
+            saved = previous.get(ident, {})
+            source = (saved.get("toolsSource") if all(saved.get(key) == value for key, value in row.items())
+                      else "administrator")
+        cleaned.append({**row, **({"toolsSource": source} if source else {})})
     cleaned.sort(key=lambda model: model["id"])
     selected = next((model for model in cleaned if model["id"] == current.get("model")), None)
     if current.get("effort") and selected:

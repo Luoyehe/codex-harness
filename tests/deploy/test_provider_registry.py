@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deploy.catalog import parse_ids
 from deploy.common import DeployError, Layout
@@ -248,6 +248,12 @@ class ProviderDiscoveryTests(unittest.TestCase):
     def setUp(self):
         self.settings = {"kind": "zhipu-coding", "revision": "a" * 32, "baseUrl": "https://open.bigmodel.cn/api/v1",
                          "apiKey": "fixture-plan", "models": []}
+        source = patch("deploy.provider_catalogs.zhipu_documented_models", return_value=[
+            {"id": "fixture-preferred", "defaultEffort": "high", "efforts": ["low", "high"]},
+            {"id": "fixture-alternative", "defaultEffort": None, "efforts": []},
+        ])
+        self.documented = source.start()
+        self.addCleanup(source.stop)
 
     def test_codex_catalog_preserves_real_reasoning_and_media_metadata(self):
         models = parse_ids(json.dumps({"models": [{"slug": "exact-vendor-model",
@@ -260,11 +266,12 @@ class ProviderDiscoveryTests(unittest.TestCase):
     def test_id_only_catalog_does_not_invent_reasoning_levels(self):
         self.assertEqual(parse_ids(b'{"data":[{"id":"unknown-model"}]}'), [{"id": "unknown-model", "defaultEffort": None, "efforts": []}])
 
-    def test_documented_zhipu_fallback_is_explicit_and_sets_a_default_when_omitted(self):
-        with patch("deploy.catalog.fetch_ids", side_effect=DeployError("catalog_not_supported", "No /models")):
+    def test_documented_directory_supplies_the_preferred_default_and_its_capabilities(self):
+        with patch("deploy.catalog.fetch_ids", side_effect=AssertionError("Coding Plan has a public Codex directory")):
             result = apply_discovery(self.settings)
-        self.assertEqual(result["model"], "glm-5.3")
-        self.assertEqual(set(next(row["efforts"] for row in result["models"] if row["id"] == "glm-5.3")), {"low", "high", "max"})
+        self.documented.assert_called_once_with()
+        self.assertEqual(result["model"], "fixture-preferred")
+        self.assertEqual(set(next(row["efforts"] for row in result["models"] if row["id"] == result["model"])), {"low", "high"})
         self.assertEqual(result["catalogSource"], "https://docs.bigmodel.cn/cn/coding-plan/tool/codex")
 
     def test_bad_keys_are_not_masked_by_a_static_vendor_catalog(self):
@@ -280,12 +287,69 @@ class ProviderDiscoveryTests(unittest.TestCase):
         value = apply_discovery(self.settings)
         value.pop("model")
         self.assertEqual(initialize(value)["model"], value["models"][0]["id"])
+        self.documented.assert_called_once_with()
 
-    def test_zhipu_uses_its_official_codex_catalog_not_an_unsupported_models_route(self):
-        with patch("deploy.catalog.fetch_ids", side_effect=AssertionError("Coding Plan does not promise GET models")):
-            result = apply_discovery(self.settings)
-        self.assertEqual({row["id"] for row in result["models"]}, {"glm-5.3", "glm-5-turbo"})
-        self.assertTrue(all(row["defaultEffort"] == "max" for row in result["models"]))
+    def test_new_public_catalog_preserves_the_existing_default_and_custom_models(self):
+        previous = {"id": "glm-5.3", "defaultEffort": "max", "efforts": ["low", "high", "max"], "contextWindow": 1048576}
+        custom = {"id": "private-model", "defaultEffort": None, "efforts": [], "supportsTools": False}
+        saved = validate_catalog({"expectedRevision": self.settings["revision"], "models": [previous, custom]},
+                                 {**self.settings, "model": previous["id"], "effort": "low"})
+        result = apply_discovery(saved)
+        self.assertEqual((result["model"], result["effort"]), (previous["id"], "low"))
+        rows = {row["id"]: row for row in result["models"]}
+        self.assertEqual(set(rows), {previous["id"], custom["id"], "fixture-preferred", "fixture-alternative"})
+        for row in saved["models"]:
+            self.assertEqual(rows[row["id"]], row)
+        self.assertEqual({row["slug"] for row in result["nativeCatalog"]["models"]}, set(rows))
+
+    def test_failed_refresh_keeps_the_saved_catalog_and_does_not_publish_a_new_generation(self):
+        from deploy.manager import Manager
+        current = apply_discovery(self.settings)
+        manager = Mock()
+        manager.providers.read.return_value = current
+        self.documented.side_effect = DeployError("catalog_unavailable", "Directory unavailable")
+        before = json.dumps(current, sort_keys=True)
+        with self.assertRaises(DeployError) as error:
+            Manager.refresh_models(manager, {"expectedRevision": current["revision"], "providerId": "default", "automatic": True})
+        self.assertEqual(error.exception.code, "catalog_unavailable")
+        manager.provider_change.assert_not_called()
+        self.assertEqual(json.dumps(current, sort_keys=True), before)
+        initial = initialize(self.settings)
+        self.assertEqual(initial["catalogError"], "Directory unavailable")
+        self.assertEqual(initial["models"], [])
+        self.assertNotIn("model", initial)
+
+    def test_legacy_preview_exposes_the_provider_result_shape_without_applying_it(self):
+        from deploy.manager import Manager
+        manager = Mock()
+        manager.providers.read.return_value = self.settings
+        preview = Manager.refresh_models(manager, {"expectedRevision": self.settings["revision"]})
+        self.assertEqual(preview["kind"], "zhipu-coding")
+        self.assertEqual(preview["revision"], self.settings["revision"])
+        self.assertEqual(preview["source"], "provider")
+        self.assertEqual(preview["catalogSource"], "https://docs.bigmodel.cn/cn/coding-plan/tool/codex")
+        self.assertFalse(preview["applied"])
+        self.assertTrue(preview["requiresConfirmation"])
+        self.assertEqual(preview["models"], self.documented.return_value)
+        manager.provider_change.assert_not_called()
+
+    def test_manual_application_preserves_an_edited_models_capabilities_on_later_sync(self):
+        from deploy.manager import Manager
+        current = apply_discovery(self.settings)
+        manager = Mock()
+        manager.providers.read.return_value = current
+        manager.provider_change.side_effect = lambda params, *, prepared: {"revision": prepared["revision"]}
+        explicit = {"id": "fixture-alternative", "defaultEffort": "low", "efforts": ["low"],
+                    "inputModalities": ["text"], "supportsTools": False, "instructions": "Local model instructions"}
+        Manager.refresh_models(manager, {"expectedRevision": current["revision"], "providerId": "default",
+                                        "confirmCapabilities": True, "models": [explicit]})
+        saved = selected(manager.provider_change.call_args.kwargs["prepared"])["settings"]
+        self.assertEqual(saved["models"][0]["toolsSource"], "administrator")
+        self.documented.return_value = [{"id": explicit["id"], "defaultEffort": "high", "efforts": ["high"],
+                                          "inputModalities": ["text", "image"], "supportsTools": True}]
+        refreshed = apply_discovery(saved)
+        self.assertEqual(refreshed["models"], saved["models"])
+        self.assertEqual(refreshed["nativeCatalog"], saved["nativeCatalog"])
 
     def test_id_only_responses_uses_explicit_provider_tool_default_without_inventing_efforts(self):
         settings = {**self.settings, "kind": "responses", "supportsTools": True}
